@@ -8,11 +8,17 @@ Locks reduce duplicate work. They do not replace idempotency, see [What a lock d
 
 ## Setup
 
-The SDK does not create the bucket. Create it once per NATS account:
+Locks need `NATS_URL` and a KV bucket named `locks`. The SDK does not create it. Create it once per NATS account:
 
 ```bash
 nats kv add locks
 ```
+
+Don't set a TTL on the bucket; each lock already has its own expiry.
+
+If your NATS user has restricted permissions, it must be able to publish to `$KV.locks.>`, `$JS.API.STREAM.INFO.KV_locks` and `$JS.API.DIRECT.GET.KV_locks`, and to subscribe to its inbox (`_INBOX.>` by default).
+
+The bucket is opened on the first lock. To find out at startup that it is missing, call `await client.SetupKVStoresAsync(ct)` yourself, once NATS is connected.
 
 ## Basic usage
 
@@ -23,14 +29,14 @@ using CLOOPS.microservices;
 using CLOOPS.NATS;
 using Microsoft.Extensions.Logging;
 
-namespace yourapp.services.background;
+namespace YourApp.Services.Background;
 
 public sealed class NightlyReport(ICloopsNatsClient client, ILogger<NightlyReport> logger)
     : CronBackgroundService("0 0 2 * * *", logger) // every day at 02:00
 {
     protected override async Task RunAsync(CancellationToken ct)
     {
-        await using var handle = await client.AcquireDistributedLockAsync("my-service.nightly-report", ct: ct);
+        await using var handle = await client.AcquireDistributedLockAsync("orders.nightly-report", ct: ct);
         if (handle is null)
         {
             return; // another pod is doing it
@@ -54,18 +60,19 @@ Three things to remember:
 ## API
 
 ```csharp
-Task<DistributedLockHandle?> AcquireDistributedLockAsync(
-    string key,
-    TimeSpan? timeout = null,
-    string? ownerId = null,
-    CancellationToken ct = default
-)
+await using var handle = await client.AcquireDistributedLockAsync(
+    key: "orders.nightly-report",
+    timeout: TimeSpan.FromSeconds(2),
+    ownerId: "report-pod-1",
+    ct: ct);
 ```
+
+Only `key` is required. The result is a `DistributedLockHandle?`.
 
 | Parameter | Meaning |
 | --- | --- |
 | `key` | Name of the lock. Must follow the [lock key rules](#lock-key-rules) |
-| `timeout` | How long to keep trying while someone else has the lock. Default 750 ms |
+| `timeout` | How long to keep trying while someone else has the lock. Default 750 ms. Must be positive: `TimeSpan.Zero` returns `null` without trying |
 | `ownerId` | Stored with the lock, to see who has it. Default `{MachineName}:{ProcessId}` |
 | `ct` | Cancels the **acquisition only**. Once you have the lock, cancelling it does not release anything |
 
@@ -75,7 +82,16 @@ What can happen:
 | --- | --- |
 | A handle | You have the lock |
 | `null` | It was still taken when `timeout` ended |
-| An exception | NATS could not answer: it is unreachable, the `locks` bucket is missing, or the key is invalid. This is not contention, so don't treat it as "someone else has it" |
+| An exception | NATS could not answer. This is not contention, so don't treat it as "someone else has it" |
+
+The usual exceptions:
+
+| Exception | Cause |
+| --- | --- |
+| `NatsJSApiException`: `stream not found` | The `locks` bucket is missing |
+| `NatsKVException`: `Key contains invalid characters` | The key breaks the [rules](#lock-key-rules) |
+| `TimeoutException` | NATS did not answer within 5 seconds, even if `timeout` is shorter |
+| `OperationCanceledException` | You cancelled `ct` while waiting |
 
 ### `DistributedLockHandle`
 
@@ -83,7 +99,7 @@ In namespace `CLOOPS.NATS.Locking`, which you only need to import to name the ty
 
 | Member | Meaning |
 | --- | --- |
-| `LockLost` | A `CancellationToken` that is cancelled when the lock is lost while you hold it. Releasing the lock yourself does not cancel it |
+| `LockLost` | A `CancellationToken` that is cancelled when the lock is lost while you hold it. Releasing the lock yourself does not cancel it. A callback you register on it must not throw, or the process ends |
 | `DisposeAsync()` | Releases the lock. Never throws and can be called twice. If NATS cannot be reached within 2 seconds, the lock expires by itself instead |
 
 ## How it works
@@ -91,6 +107,8 @@ In namespace `CLOOPS.NATS.Locking`, which you only need to import to name the ty
 - A lock is a lease of 20 seconds. The handle renews it every 10 seconds in the background, and retries renewals that fail.
 - If a pod crashes, its lease runs out and another pod can take the lock within about 20 seconds.
 - `LockLost` is cancelled when another instance took or deleted the lock, or 18 seconds after the last successful renewal. That is 2 seconds before the lease ends, so well-behaved work has stopped by then.
+- Waiting callers try again every 50 to 500 ms. There is no queue, so the one that waited longest does not necessarily get the lock.
+- Locks are not re-entrant. Taking a key you already hold returns `null`, also in the same process.
 - A handle that is never disposed keeps the lock until the process exits.
 
 These times are fixed.
@@ -105,33 +123,33 @@ Work that must never happen twice needs its own guard: a unique constraint, a co
 
 ## Lock key rules
 
-> ⚠️ **A lock key is a NATS KV key, and NATS KV keys may not contain `:`.**
+> **A lock key is a NATS KV key, and NATS KV keys may not contain `:`.**
 >
 > Use only letters, digits and `-`, `_`, `=`, `/`, `.`. A key may not be empty, and may not start or end with `.`.
 >
 > **`.` is the separator.** Write `service.resource`, never the Redis-style `service:resource`.
 
 ```text
-✅ my-service.nightly-cleanup
-✅ cache-refresh.patients
+orders.nightly-cleanup      valid
+cache-refresh.customers     valid
 
-❌ my-service:nightly-cleanup    throws NatsKVException
-❌ cache refresh patients        spaces are not allowed either
+orders:nightly-cleanup      invalid, throws NatsKVException
+cache refresh customers     invalid, no spaces either
 ```
 
-This is easy to get wrong, because Redis cache keys in the same codebase **do** use `:` (see [Caching → Key Structure](./caching.md#key-structure)).
+This is easy to get wrong, because Redis cache keys in the same codebase **do** use `:` (see [cache key structure](./caching-advanced.md#key-structure)).
 
 If part of the key is dynamic, such as a tenant ID, validate it to get a clear error:
 
 ```csharp
 using CLOOPS.microservices;
 
-var lockKey = $"my-service.{tenantId}";
+var lockKey = $"orders.{tenantId}";
 NatsKvKey.Validate(lockKey, nameof(lockKey));
-// ArgumentException: NATS KV key 'my-service.acme:eu' is invalid: character ':' at position 15 is not allowed. ...
+// ArgumentException: NATS KV key 'orders.acme:eu' is invalid: character ':' at position 11 is not allowed. ...
 ```
 
-`NatsKvKey` also has `IsValid(key)` and `GetValidationError(key)`, which do not throw.
+`NatsKvKey` has [more helpers](./kv.md#key-rules) that do not throw.
 
 `ownerId` is not a key, so `:` is fine there.
 
@@ -143,7 +161,7 @@ If the work must happen, give `timeout` a larger value instead of writing a retr
 
 ```csharp
 await using var handle = await client.AcquireDistributedLockAsync(
-    "my-service.rebuild-index",
+    "orders.rebuild-index",
     TimeSpan.FromSeconds(30),
     ct: ct);
 ```
@@ -172,6 +190,18 @@ Always take them in the same order everywhere, for example alphabetically. Other
 - Losing a race for a free lock **throws** `NatsKVCreateException` or `NatsKVWrongLastRevisionException` instead of returning `null`. Treat both as "not acquired".
 
 Old and new versions can share a bucket, so you can upgrade services one at a time. A service keeps the old behaviour until it is upgraded. To upgrade, remove your own `cloops.nats` reference or raise it to 2.1.0.
+
+## Watch it
+
+The SDK logs nothing and has no metric when you take or lose a lock, so log it yourself if it matters. Each lock operation is a [span](./tracing.md) named `$KV.locks publish` or similar.
+
+To see who has a lock, read it. `owner` is the `ownerId`, by default the pod name and process ID:
+
+```bash
+nats kv get locks orders.nightly-report
+```
+
+To take it away from a stuck pod, delete it with `nats kv del locks orders.nightly-report`. The holder's `LockLost` is cancelled at its next renewal, within about 10 seconds.
 
 ## Troubleshooting
 

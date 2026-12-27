@@ -1,7 +1,7 @@
 namespace CLOOPS.microservices;
 
 /// <summary>The inbox's SQL for one database.</summary>
-/// <param name="CreateTable">Creates the table and its index as one atomic step. Also printed in docs/outbox.md.</param>
+/// <param name="CreateTable">Creates the table and its index as one atomic step. Also printed in docs/inbox.md.</param>
 /// <param name="TryInsert">Inserts a message and returns whether it was new. Waits for a transaction that is inserting the same one.</param>
 /// <param name="DeleteOld">Deletes at most <c>@count</c> entries older than <c>@days</c>.</param>
 internal sealed record InboxSql(string CreateTable, string TryInsert, string DeleteOld)

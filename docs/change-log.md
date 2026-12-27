@@ -57,8 +57,8 @@ December 26, 2026. Supports .NET 10 and .NET 11.
 - [Tracing](/docs/tracing.md) of REST, NATS, HTTP and SQL calls, with trace IDs in the logs.
 - [REST metrics](/docs/metrics.md#rest-metrics), and metrics for queues and [caches](/docs/caching.md).
 - [Retries, backoff and heartbeats for NATS consumers](/docs/consumer.md#retries-and-long-handlers): `MaxAttempts`, `RetryBackoff` and `HeartbeatFor`.
-- [Dead letters and replay](/docs/consumer.md#dead-letters) for NATS consumers: `DeadLetter` keeps a message that failed for good, with its error. `NatsDeadLetterQueue` lists, replays and deletes them.
-- [Outbox and inbox](/docs/outbox.md) for SQL Server and Postgres, off by default. With `ENABLE_OUTBOX`, an event saved in your transaction is published even after a crash. With `ENABLE_INBOX`, a message delivered twice is handled once.
+- [Dead letters and replay](/docs/dead-letters.md) for NATS consumers: `DeadLetter` keeps a message that failed for good, with its error. `NatsDeadLetterQueue` lists, replays and deletes them.
+- [Outbox](/docs/outbox.md) and [inbox](/docs/inbox.md) for SQL Server and Postgres, off by default. With `ENABLE_OUTBOX`, an event saved in your transaction is published even after a crash. With `ENABLE_INBOX`, a message delivered twice is handled once. Start with [Reliable Messaging](/docs/reliable-messaging.md).
 - [Your own readiness checks](/docs/rest.md#your-own-check) with `IReadinessCheck`.
 - `net11.0` as a second target. Services can stay on `net10.0`.
 - The [roadmap](/docs/roadmap.md): what we left out on purpose, and what to do meanwhile.
@@ -91,6 +91,10 @@ December 26, 2026. Supports .NET 10 and .NET 11.
 - A failed rollback no longer hides the error that caused it.
 - `DB.pars` parameters can be reused in a second command.
 - The startup banner no longer prints credentials that are part of `NATS_URL`.
+- Three mistakes that went unnoticed are now logged. What the app does is unchanged:
+  - a [consumer with a wrong signature](/docs/consumer.md#writing-a-handler), next to valid ones, as an error;
+  - a class in `Services.Http` that [does not inherit `BaseHttpService`](/docs/api.calls.md) and is not registered, as a warning;
+  - on SQL Server, a [statement on a transaction that has ended](/docs/db-transactions.md#manual-control), as a warning. It runs outside the transaction.
 
 ### Upgrade notes
 

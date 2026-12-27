@@ -41,6 +41,8 @@ Comprehensive guides available in the [docs](https://github.com/connectionloops/
 
 For data persistence, see [which store to choose](https://github.com/connectionloops/cloops.microservices/blob/main/docs/data-persistence.md): SQL Server or PostgreSQL, TigerBeetle, Manticore, NATS KV or MinIO.
 
+For messages that must not be lost or handled twice, start with [Reliable Messaging](https://github.com/connectionloops/cloops.microservices/blob/main/docs/reliable-messaging.md): outbox, inbox and dead letters.
+
 > This SDK is built on [cloops.nats](https://github.com/connectionloops/cloops.nats), which provides annotation-based consumer definitions and foundational features.
 
 ## Agent Skill

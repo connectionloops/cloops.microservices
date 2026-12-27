@@ -54,13 +54,14 @@ public class SdkTableTests
     [Fact]
     public void Docs_PrintTheScriptsTheSdkRuns()
     {
-        var docs = Normalise(File.ReadAllText(Path.Combine(RepositoryRoot(), "docs", "outbox.md")));
+        var (outbox, inbox) = (Page("outbox.md"), Page("inbox.md"));
         foreach (var backend in new[] { DbBackend.For("Server=x"), DbBackend.For("Host=x") })
         {
-            Assert.Contains(Normalise(OutboxSql.For(backend).CreateTable), docs);
-            Assert.Contains(Normalise(InboxSql.For(backend).CreateTable), docs);
+            Assert.Contains(Normalise(OutboxSql.For(backend).CreateTable), outbox);
+            Assert.Contains(Normalise(InboxSql.For(backend).CreateTable), inbox);
         }
 
+        static string Page(string name) => Normalise(File.ReadAllText(Path.Combine(RepositoryRoot(), "docs", name)));
         static string Normalise(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         static string RepositoryRoot([System.Runtime.CompilerServices.CallerFilePath] string file = "") =>
             Path.GetFullPath(Path.Combine(Path.GetDirectoryName(file)!, "..", "..", ".."));

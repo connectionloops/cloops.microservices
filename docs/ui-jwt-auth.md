@@ -17,6 +17,8 @@ The SDK registers `INatsTokenMintingService`. Login, sessions and deciding who m
 
 Set both and `INatsTokenMintingService` can be injected. Otherwise it is not registered. If only one is set (blank counts as not set), the app still starts and logs one warning naming the missing one.
 
+[Where to find the two keys](./config.md#minting-nats-credentials). When it is on, the startup log says `Configured NATS token minting`. The values are not checked at startup: a wrong seed throws at the first mint.
+
 ## Mint: your endpoint
 
 `ISessionService` is yours: a session cookie, an OIDC token, whatever the app already uses. The endpoint is `RestAuth.Public` because `RestAuth.Required` expects a shared secret, which a browser cannot keep.
@@ -27,9 +29,9 @@ using CLOOPS.microservices;
 using CLOOPS.NATS;
 using CLOOPS.NATS.Messages;
 using Microsoft.AspNetCore.Http;
-using orders.Services;
+using YourApp.Services;
 
-namespace orders.Rest;
+namespace YourApp.Rest;
 
 public partial class NatsCredsEndpoints(ISessionService sessions, INatsTokenMintingService minting)
 {
@@ -63,6 +65,15 @@ public partial class NatsCredsEndpoints(ISessionService sessions, INatsTokenMint
 }
 ```
 
+`MintNatsUserCreds` returns the text of a NATS `.creds` file. It signs locally and does not contact the server. `NatsCredsRequest` has these properties:
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `userName` | `no-user` | Name of the user, shown in the NATS server's logs |
+| `allowPubs`, `allowSubs` | Empty, which means **everything** | Subjects the user may publish or subscribe to |
+| `denyPubs`, `denySubs` | Empty | Subjects refused, even if allowed above |
+| `expMs` | `300000` (5 minutes) | Lifetime in milliseconds |
+
 The consumer listens on `orders.ui.*.get` and takes the user from the **subject**, which NATS checked. A user id in the payload is only a claim.
 
 ## Check the reply subject: your consumers
@@ -74,7 +85,7 @@ So accept a request only if its reply subject is in the caller's own inbox. An i
 ```csharp
 using CLOOPS.NATS;
 
-namespace orders;
+namespace YourApp.Hooks;
 
 public sealed class UiReplyInterceptor : INatsConsumerInterceptor
 {
@@ -103,7 +114,7 @@ public sealed class UiReplyInterceptor : INatsConsumerInterceptor
 }
 ```
 
-Register it before any other interceptor, because the others may send a reply when they reject:
+Register it in `Program.cs` before any other [interceptor](./consumer-hooks.md#registering), because the others may send a reply when they reject:
 
 ```csharp
 app.builder.Services.AddNatsConsumerInterceptor<UiReplyInterceptor>();
@@ -171,3 +182,15 @@ A failed refresh is retried on the next tick, and the connection comes back when
 8. **Treat creds as a password.** HTTPS and `wss://` only, `Cache-Control: no-store`, no logging. Keep them in memory, not in `localStorage` or a URL.
 
 Test the grant, too: subscribe to another user's subject and expect a permissions violation. A timeout proves nothing.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `Unable to resolve service for type 'CLOOPS.NATS.INatsTokenMintingService'` | One or both variables are missing. The startup log names the missing one if you set only one |
+| Minting throws `Invalid base32 character` or `Invalid CRC` | `NATS_ACCOUNT_SIGNING_SEED` is not a complete seed. Copy it again, from `SA` to the end |
+| The browser gets an authorization error with fresh creds | `NATS_ACCOUNT_PUBLIC_KEY` is the signing key instead of the main account; or the signing key was not added to the account on the server |
+| A request from the browser times out | `inboxPrefix` does not match `allowSubs`; or the interceptor rejected it, which logs a warning in your service |
+| A subscription gets nothing | The subject is not in `allowSubs`. The browser's connection status reports the permissions violation |
+
+[Back to documentation index](./README.md)

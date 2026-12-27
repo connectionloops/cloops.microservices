@@ -22,7 +22,7 @@ The `cloops.microservices` SDK provides a simple and flexible configuration syst
 You can extend `BaseAppSettings` to add your own configuration properties:
 
 ```csharp
-namespace yourapp.services;
+namespace YourApp.Services;
 
 public class AppSettings : BaseAppSettings
 {
@@ -42,7 +42,7 @@ Put `AppSettings` in a namespace ending with `services`, so the SDK registers it
 
 ```csharp
 using CLOOPS.microservices;
-using yourapp.services;
+using YourApp.Services;
 
 var app = new App();
 app.appSettings = new AppSettings(); // Use your custom class
@@ -78,7 +78,7 @@ On/off variables accept `True`, `False`, `1` or `0` in any case. The one excepti
 | `NATS_URL` | `NatsURL` | `nats://localhost:4222` | No | NATS server. **Set it to an empty string to run without NATS**, otherwise the service [never becomes ready](./rest.md#readiness) |
 | `NATS_CREDS` | `NatsCreds` | None | If the server needs it | Content of the credentials file, not its path. **Secret** |
 | `ENABLE_NATS_CONSUMERS` | `EnableNatsConsumers` | `False` | Yes, to receive messages | Starts your `[NatsConsumer]` methods |
-| `NATS_CONSUMER_MAX_DOP` | | `128` | No | How many messages are handled at once. At 200 ms per message, 128 gives about 640 messages a second |
+| `NATS_CONSUMER_MAX_DOP` | | `128` | No | How many messages each consumer handles at once, per pod. At 200 ms per message, 128 gives about 640 messages a second |
 | `NATS_SUBSCRIPTION_QUEUE_SIZE` | | 2 × `NATS_CONSUMER_MAX_DOP` (`256`) | No | Messages held in memory per subscription. If it is too high, JetStream messages wait longer than their ack wait and are delivered twice |
 | `NATS_CONSUMER_DOUBLE_ACK` | | `True` | No | Waits for the server to confirm each JetStream ack. `False` is faster, but a crash can lose an ack and repeat a message. Accepts only `True` or `False`; anything else, including `0`, means `True` |
 | `NATS_DRAIN_TIMEOUT_SECONDS` | `NatsDrainTimeoutSeconds` | `20` | No | Time running handlers get to finish at [shutdown](./rest.md#shutdown). |
@@ -122,13 +122,13 @@ To find them, on the machine that holds your `nsc` keys:
 
 ### Outbox and inbox
 
-See [Outbox and Inbox](./outbox.md).
+See [Reliable Messaging](./reliable-messaging.md).
 
 | Variable | Property | Default | Required | What it does |
 | --- | --- | --- | --- | --- |
-| `ENABLE_OUTBOX` | `EnableOutbox` | `False` | Yes | Turns on `IOutbox` and publishes saved events from this pod. Needs `CNSTR` and `NATS_URL` |
-| `ENABLE_INBOX` | `EnableInbox` | `False` | Yes | Turns on `IInbox`. Needs `CNSTR` |
-| `INBOX_RETENTION_DAYS` | `InboxRetentionDays` | `14` | No | How long handled messages are remembered. Must exceed the longest redelivery and [how long dead letters are kept](./outbox.md#retention) |
+| `ENABLE_OUTBOX` | `EnableOutbox` | `False` | Yes | Turns on [`IOutbox`](./outbox.md) and publishes saved events from this pod. Needs `CNSTR` and `NATS_URL` |
+| `ENABLE_INBOX` | `EnableInbox` | `False` | Yes | Turns on [`IInbox`](./inbox.md). Needs `CNSTR` |
+| `INBOX_RETENTION_DAYS` | `InboxRetentionDays` | `14` | No | How long handled messages are remembered. Must exceed the longest redelivery and [how long dead letters are kept](./inbox.md#retention) |
 
 ### Storage and search
 
@@ -160,7 +160,7 @@ See [Outbox and Inbox](./outbox.md).
 
 | Variable | Property | Default | Required | What it does |
 | --- | --- | --- | --- | --- |
-| `TB_ADDRESSES` | `TigerBeetleAddresses` | None | Yes | Comma-separated replica addresses. Registers [`TigerBeetle.Client`](./tigerbeetle.md) |
+| `TB_ADDRESSES` | `TigerBeetleAddresses` | None | Yes | Comma-separated replica addresses, as IP addresses, e.g. `127.0.0.1:3000`. Registers [`TigerBeetle.Client`](./tigerbeetle.md) |
 | `TB_CLUSTER_ID` | `TigerBeetleClusterId` | `0` | No | Cluster ID. |
 
 ### Snowflake IDs
@@ -168,7 +168,7 @@ See [Outbox and Inbox](./outbox.md).
 | Variable | Property | Default | Required | What it does |
 | --- | --- | --- | --- | --- |
 | `ENABLE_SNOWFLAKE_ID` | `EnableSnowflakeId` | `False` | Yes | Registers the [ID generator](./snowflake-id.md) |
-| `SNOWFLAKE_GENERATOR_ID` | `SnowflakeGeneratorId` | None | Yes | Number unique to each replica and stable across restarts. Without it the app stops at startup |
+| `SNOWFLAKE_GENERATOR_ID` | `SnowflakeGeneratorId` | None | Yes | Number from `0` to `1023`, unique to each replica and stable across restarts. Without it the app stops at startup |
 
 ### Example
 
@@ -247,7 +247,7 @@ Doppler automatically injects environment variables from your configured project
 ### Basic Injection
 
 ```csharp
-namespace yourapp.services;
+namespace YourApp.Services;
 
 public class MyService
 {
@@ -272,5 +272,5 @@ public class MyService
 
 **Next Steps:**
 
-- **[Registering your first NATS consumer](./consumer.md)**
+- **[Your first consumer](./first-consumer.md)**
 - [Back to documentation index](./README.md)

@@ -37,6 +37,7 @@ public partial class App
             return;
         }
 
+        LogInvalidConsumers();
         builder.Services.AddHostedService<NatsConsumerService>();
         Log.Information("✅ Registered NATS consumers");
     }

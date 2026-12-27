@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Runtime.CompilerServices;
+using Serilog;
 
 namespace CLOOPS.microservices;
 
@@ -136,6 +137,12 @@ internal sealed class DbSession : IAsyncDisposable
 
     private DbCommand CreateCommand(string query, int timeout)
     {
+        if (_transaction is { Connection: null })
+        {
+            // SqlClient drops a transaction that has ended and runs the command on its own.
+            Log.Warning("⚠️ A statement runs outside its transaction, which has already ended. It is saved at once and cannot be rolled back");
+        }
+
         var command = _connection.CreateCommand();
         command.CommandText = query;
         command.CommandTimeout = timeout;

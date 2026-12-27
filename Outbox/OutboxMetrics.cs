@@ -11,10 +11,10 @@ internal sealed class OutboxMetrics
     public OutboxMetrics(IMeterFactory meters)
     {
         var meter = meters.Create("AppMetrics");
-        backlog = meter.CreateGauge<long>("outbox_backlog", "count", "Events waiting in the outbox");
+        backlog = meter.CreateGauge<long>("outbox_backlog", description: "Events waiting in the outbox");
         oldestAge = meter.CreateGauge<long>("outbox_oldest_age", "s", "Age of the oldest event in the outbox");
-        Published = meter.CreateCounter<long>("outbox_published_total", "count", "Outbox events stored by a stream");
-        Failures = meter.CreateCounter<long>("outbox_failures_total", "count", "Failed attempts to publish an outbox event");
+        Published = meter.CreateCounter<long>("outbox_published_total", description: "Outbox events stored by a stream");
+        Failures = meter.CreateCounter<long>("outbox_failures_total", description: "Failed attempts to publish an outbox event");
     }
 
     internal Counter<long> Published { get; }

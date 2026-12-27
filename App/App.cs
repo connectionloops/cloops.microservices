@@ -75,9 +75,10 @@ public partial class App
     /// <returns>A task that represents the asynchronous operation</returns>
     public Task RunAsync()
     {
-        // Both need to see what the app itself registered after the constructor.
+        // These need to see what the app itself registered after the constructor.
         AddReadinessChecks(builder.Services, GetTargetTypes());
         RegisterNatsConsumers();
+        LogUnregisteredHttpServices();
 
         // build it
         host = builder.Build();

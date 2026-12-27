@@ -1,75 +1,95 @@
 # Tracing
 
-The SDK traces each request across services with OpenTelemetry. Set `OTELENDPOINT` (see [Metrics](./metrics.md#configuration)) to export the spans.
+A trace shows one request as it moves through your services: the REST call, the NATS messages it caused, and the SQL and HTTP calls in each handler. The SDK records this with OpenTelemetry, and puts the same trace ID [in your logs](./logging.md#following-one-request-across-services).
+
+## Turn it on
+
+Set `OTELENDPOINT` to send traces to a collector, as for [metrics](./metrics.md#configuration). There is nothing to add to your code.
+
+Without `OTELENDPOINT` no traces are exported, but trace IDs still travel between services and appear in logs.
 
 ## What is traced
 
-| Work | Notes |
-| --- | --- |
-| Inbound REST | Named by route, e.g. `GET /orders/{id}`. `/healthz` and `/readyz` are excluded |
-| NATS publish, request and receive | From NATS.Net's own `NATS.Net` source, including JetStream and KV calls |
-| Outbound HTTP | `HttpClient` |
-| SQL Server | `Microsoft.Data.SqlClient` |
-| PostgreSQL | `Npgsql` |
-| Your own spans | From the source named after your assembly |
+| Work | Span name | Notes |
+| --- | --- | --- |
+| REST request | `GET /orders/{id}` | Not `/healthz` and `/readyz` |
+| NATS handler | `orders.created process` | Marked as failed when the handler throws or, on JetStream, does not acknowledge the message |
+| NATS publish, request, receive | `orders.created publish`, `... request`, `... receive` | Includes JetStream, KV and acks, with names such as `$JS.ACK publish` |
+| `HttpClient` call | `GET` | |
+| SQL Server and PostgreSQL command | `select orders`, `postgresql` | Contains the SQL text |
+| [Background queue](./background-work-queues.md) job | `queue <name>` | Part of the trace that enqueued it |
+| [Outbox](./outbox.md) publish | `outbox publish` | Part of the trace that saved the event |
+| Your own | You choose | See [below](#your-own-spans) |
 
-Trace context travels in the standard `traceparent` header, over both HTTP and NATS. Redis is not traced.
+Not traced: Redis, and [background jobs](./background-jobs.md) unless you start a span yourself.
+
+> **SQL text can contain data.** SQL Server literals are replaced by `?`, but PostgreSQL text is exported as you wrote it. Pass values as [parameters](./db.md), which are not exported.
+
+Each span carries the service name, version, pod and cluster, the same [attributes](./metrics.md#labels-that-identify-the-service) as metrics.
+
+## How a trace crosses services
+
+The trace travels in the standard `traceparent` header, over HTTP and NATS. A service continues the trace of its caller, or starts a new one. NATS handlers do this from `cloops.nats` 2.1.0 on; the SDK brings 2.2.0.
+
+**Create a new `NatsHeaders` for each publish.** NATS.Net writes `traceparent` into the headers you pass. Sharing one object between publishes mixes up their traces and is not thread-safe.
 
 ## Your own spans
 
-Create an `ActivitySource` named `appSettings.AssemblyName`. Background work needs this to get a trace ID in its logs:
+Create an `ActivitySource` named `appSettings.AssemblyName`, which the SDK already listens to. A span makes a slow step visible, and gives background work a trace ID:
 
 ```csharp
 using System.Diagnostics;
-using Microsoft.Extensions.Hosting;
+using CLOOPS.microservices;
 using Microsoft.Extensions.Logging;
 
 namespace YourApp.Services.Background;
 
-public class CleanupService(BaseAppSettings settings, ILogger<CleanupService> logger) : BackgroundService
+public sealed class CleanupJob(BaseAppSettings settings, ILogger<CleanupJob> logger)
+    : CronBackgroundService("0 0 * * * *", logger) // every hour
 {
     private readonly ActivitySource source = new(settings.AssemblyName);
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override async Task RunAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromHours(1));
-        while (await timer.WaitForNextTickAsync(stoppingToken))
-        {
-            using var activity = source.StartActivity("cleanup"); // one trace per run
-            logger.LogInformation("Cleaning up");
-        }
+        using var activity = source.StartActivity("cleanup"); // one trace per run
+        activity?.SetTag("cleanup.kind", "expired-orders");
+        logger.LogInformation("Cleaning up");
+        await Task.Delay(100, ct); // your work
     }
 }
 ```
 
-## NATS consumers on cloops.nats 2.0.0
+`StartActivity` returns `null` if nobody listens, hence the `?.`. To mark a span as failed, call `activity?.SetStatus(ActivityStatusCode.Error, "reason")`. Exceptions don't do that by themselves in your own spans.
 
-The SDK brings `cloops.nats` 2.2.0. Since 2.1.0 it makes the message's trace current before it calls your handler. Only if your project pins 2.0.0, do it yourself in the first line:
+### Add another source
+
+To export the spans of a library, add its source in `Program.cs`:
 
 ```csharp
-[NatsConsumer("orders.process")]
-public Task<NatsAck> ProcessOrder(NatsMsg<string> msg, CancellationToken ct)
-{
-    using var activity = msg.StartActivity(nameof(ProcessOrder));
-    logger.LogInformation("Processing order");
-    return Task.FromResult(new NatsAck(_isAck: true));
-}
+using CLOOPS.microservices;
+using OpenTelemetry.Trace;
+
+var app = new App();
+app.builder.Services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddSource("Some.Library"));
+await app.RunAsync();
 ```
 
 ## Sampling
 
-Every trace is kept by default. Use the standard OpenTelemetry variables to keep fewer, e.g. 10%:
+Every trace is exported by default. To keep fewer, use the standard OpenTelemetry variables. This keeps 10%:
 
 ```bash
 OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-Prefer a `parentbased_*` sampler, so a service follows the decision of its caller and traces stay whole. Logs keep their trace IDs whether or not a trace is sampled: a dropped trace still sends its ID to the next service, but is not exported.
+Prefer a `parentbased_*` sampler: a service then follows its caller's decision, so traces stay whole.
 
-## Hot NATS publishers
+A trace that is not kept still has an ID, in logs and in the messages to the next service.
 
-Tracing allocates about 1.6 KB per publish. A service that publishes very large volumes can switch NATS tracing off at startup:
+## Very high publish rates
+
+Tracing allocates about 1.6 KB per NATS publish. If that matters, switch NATS tracing off at the start of `Program.cs`:
 
 ```csharp
 using NATS.Client.Core;
@@ -79,17 +99,20 @@ NatsInstrumentationOptions.Default.Filter = _ => false;
 
 This covers every NATS call in the process. Its messages then carry no trace ID, so logs no longer correlate across NATS.
 
-## Do not share `NatsHeaders`
-
-NATS.Net writes `traceparent` into the headers you pass. Create a new `NatsHeaders` for each publish: sharing one between concurrent publishes is not thread-safe and mixes up their traces.
-
 ## At shutdown
 
-At shutdown the last spans and metrics are sent after everything else has stopped. If the collector does not answer, exit is delayed by at most 5 seconds, so leave room for it in [`terminationGracePeriodSeconds`](./rest.md#shutdown).
+The last spans and metrics are sent after everything else has stopped. If the collector does not answer, exit is delayed by at most 5 seconds. Leave room for it in [`terminationGracePeriodSeconds`](./rest.md#shutdown).
 
-## Without a collector
+## Troubleshooting
 
-When `OTELENDPOINT` is not set, no OpenTelemetry pipeline is created. Only the trace IDs are kept, for [logs](./logging.md#following-one-request-across-services).
+| Problem | Check |
+| --- | --- |
+| No traces at all | The same as for [metrics](./metrics.md#troubleshooting): variable name, gRPC port, `http://` |
+| Some traces are missing | Is a sampler set here? With a `parentbased_*` sampler the caller decides: a `traceparent` header that ends in `-00` means "don't keep" |
+| A trace stops at one service | Does that service export to the same collector? Does it switch NATS tracing off, or copy messages without their headers? |
+| Your own spans are missing | The name of the `ActivitySource` must be the assembly name, or [added](#add-another-source) |
+| Logs of a background job have no trace ID | Start a span for each run, as above |
+| Unrelated work shares a trace | Is one `NatsHeaders` object used for several publishes? |
 
 ---
 

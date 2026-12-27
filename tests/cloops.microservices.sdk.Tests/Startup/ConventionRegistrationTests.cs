@@ -37,6 +37,7 @@ public class ConventionRegistrationTests
     [InlineData(typeof(AbstractService))]
     [InlineData(typeof(PlainService.Nested))]
     [InlineData(typeof(NotAHostedService))]
+    [InlineData(typeof(ForgottenApi))]
     [InlineData(typeof(IDisposable))]
     [InlineData(typeof(SampleService.Forest.NotRest))]
     [InlineData(typeof(SampleService.WebServices.NotInAServicesNamespace))]

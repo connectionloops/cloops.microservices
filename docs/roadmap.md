@@ -24,7 +24,7 @@ What we deferred, and when to build it. **None of these are in the SDK today.** 
 
 ## Messaging
 
-Durable NATS (JetStream) delivers **at least once**: a message can arrive twice (use the [inbox](./outbox.md#inbox)), and a handler can fail every time (use [dead letters](./consumer.md#dead-letters)).
+Durable NATS (JetStream) delivers **at least once**: a message can arrive twice (use the [inbox](./inbox.md)), and a handler can fail every time (use [dead letters](./dead-letters.md)). See [Reliable Messaging](./reliable-messaging.md).
 
 ### Sagas and workflows (Temporal)
 
