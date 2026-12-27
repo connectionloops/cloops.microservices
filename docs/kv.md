@@ -1,144 +1,242 @@
 # NATS KV
 
-Part of [Data Persistence](./data-persistence.md).
+NATS KV stores small values under a key, inside the NATS you already have. Use it for shared state that you look up by exact key: session data, counters, small settings, progress of a job. It can also stop two pods from overwriting each other, and tell you when a value changes.
 
-NATS JetStream Key-Value is the **lowest-latency** document store in `cloops.microservices`. Use it for small values looked up by an exact key — not for relational data, search, or large blobs.
+| You need | Use |
+| --- | --- |
+| Small values by exact key, up to a few KB | NATS KV |
+| Relations, queries, several writes in one transaction | [SQL](./db.md) |
+| Search or filters | [Manticore](./manticore.md) |
+| Files and large values | [MinIO](./min-io.md) |
+| Money movements | [TigerBeetle](./tigerbeetle.md) |
+| Faster reads of data that lives elsewhere | [Caching](./caching.md) |
+| Only one pod doing a job | [Distributed locks](./distributed-locks.md) |
 
-Access the default KV context from the injected NATS client (`CloopsNatsClient` / `ICloopsNatsClient` as `cnc`):
+## Turn it on
+
+KV needs `NATS_URL` and a NATS server with JetStream. There is no SDK setting. Values live in a **bucket**, which you create once.
+
+Create it on the command line or in your deployment:
+
+```bash
+nats kv add sessions --history=1 --ttl=24h
+```
+
+or from code, which is safe to repeat on every start:
 
 ```csharp
+await nats.CreateKVContext().CreateOrUpdateStoreAsync(
+    new NatsKVConfig("sessions") { MaxAge = TimeSpan.FromHours(24) }, ct);
+```
+
+`CreateStoreAsync` also accepts an existing bucket, but throws if its settings differ.
+
+| `NatsKVConfig` | Default | Meaning |
+| --- | --- | --- |
+| `Bucket` | Required | Letters, digits, `_` and `-`. **No dots** |
+| `History` | 1 | Old values kept per key, up to 64 |
+| `MaxAge` | No limit | Entries expire this long after they were written |
+| `LimitMarkerTTL` | Off | Allows [expiry per key](#expiry). How long the marker of an expired key is kept |
+| `MaxValueSize` | No limit | Largest value in bytes. Headers count too, so leave some room |
+| `MaxBytes` | No limit | Largest size of the bucket |
+| `NumberOfReplicas` | 1 | Copies in a NATS cluster. Use 3 in production clusters |
+| `Storage` | File | File or memory |
+
+## Your first bucket
+
+Inject `ICloopsNatsClient` and open the bucket from `CreateKVContext()`:
+
+```csharp
+namespace YourApp.Models;
+
+public sealed record Session(string UserId, DateTimeOffset LastSeen);
+```
+
+```csharp
+using CLOOPS.NATS;
 using NATS.Client.KeyValueStore;
+using YourApp.Models;
 
-INatsKVStore bucket = await cnc.KvContext.GetStoreAsync("bucket-name");
-```
+namespace YourApp.Services;
 
-> Prefer `cnc.KvContext` (the shared default context). On `ICloopsNatsClient`, `CreateKVContext()` returns an equivalent context if you need one explicitly.
-
-## When to use NATS KV
-
-| Choose NATS KV when…                                              | Prefer something else when…                                                |
-| ----------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| You need the **lowest latency** get-by-id path (typically < 20ms) | Data has relations / multi-table writes → [SQL Server](./mssql.md)         |
-| Values are **small** (keep each value **< 4KB**)                  | Values are large / object-backed → [NimbusDb](./nimbusdb.md)               |
-| Access is **by exact key only**                                   | You need search / filters on many properties → [Manticore](./manticore.md) |
-| You need **optimistic concurrency** (revision CAS)                | Ledger / money movement → [TigerBeetle](./tigerbeetle.md)                  |
-
-**Good fits:** session-ish metadata, feature toggles, small config snapshots, counters/sequences, coordination state, and anything that is “one key → one tiny value” at high QPS.
-
-**Not a fit:** ad-hoc queries, secondary indexes, multi-key transactions, or payloads that grow past a few KB.
-
-## Core API
-
-Resolve a bucket once, then call store methods:
-
-```csharp
-INatsKVStore bucket = await cnc.KvContext.GetStoreAsync("profiles");
-```
-
-| Method                                 | Behavior                                  |
-| -------------------------------------- | ----------------------------------------- |
-| `PutAsync(key, value)`                 | Unconditional write (last writer wins)    |
-| `CreateAsync(key, value)`              | Create only if the key does **not** exist |
-| `UpdateAsync(key, value, revision)`    | Write only if `revision` matches (CAS)    |
-| `GetEntryAsync<T>(key)`                | Read value + current `Revision`           |
-| `DeleteAsync(key)` / `PurgeAsync(key)` | Soft-delete / purge history               |
-
-`Try*` variants (`TryCreateAsync`, `TryUpdateAsync`, `TryGetEntryAsync`, …) return a result instead of throwing.
-
-### Tiny examples
-
-**Create / put / get**
-
-```csharp
-await bucket.CreateAsync("user.42.color", "blue");
-await bucket.PutAsync("user.42.color", "green"); // overwrite
-
-var entry = await bucket.GetEntryAsync<string>("user.42.color");
-// entry.Value == "green", entry.Revision is the CAS token
-```
-
-**Optimistic update (revision must match)**
-
-```csharp
-var entry = await bucket.GetEntryAsync<string>("user.42.color");
-await bucket.UpdateAsync("user.42.color", "red", entry.Revision);
-// throws NatsKVWrongLastRevisionException if another writer raced you
-```
-
-## Optimistic concurrency control
-
-Every KV entry carries a monotonically increasing **revision**. `UpdateAsync` is compare-and-swap: the write succeeds only when the revision you pass still matches the server.
-
-Use this whenever multiple instances may mutate the same key and “last writer wins” is unacceptable.
-
-### Distributed locks
-
-Do **not** hand-roll locks with raw KV. The SDK already ships a first-class API on top of NATS KV:
-
-→ **[Distributed Locks](./distributed-locks.md)** (`AcquireDistributedLockAsync`)
-
-That guide covers lease renewal, expired-lock stealing, and disposal.
-
-### Sequence generator
-
-A classic OCC pattern: store a counter, read its revision, then `UpdateAsync` the next value.
-
-```csharp
-const string key = "invoice.seq";
-INatsKVStore bucket = await cnc.KvContext.GetStoreAsync("sequences");
-
-// seed once
-await bucket.TryCreateAsync(key, 0L);
-
-while (true)
+public sealed class SessionStore(ICloopsNatsClient nats)
 {
-    var entry = await bucket.GetEntryAsync<long>(key);
-    var next = entry.Value + 1;
+    private readonly INatsKVContext kv = nats.CreateKVContext();
 
-    var result = await bucket.TryUpdateAsync(key, next, entry.Revision);
-    if (result.Success)
-        return next; // won the CAS — this is your sequence number
+    public async Task SaveAsync(string sessionId, Session session, CancellationToken ct)
+    {
+        var sessions = await kv.GetStoreAsync("sessions", ct);
+        await sessions.PutAsync($"session.{sessionId}", session, cancellationToken: ct);
+    }
 
-    // lost the race — retry with the latest revision
+    public async Task<Session?> FindAsync(string sessionId, CancellationToken ct)
+    {
+        var sessions = await kv.GetStoreAsync("sessions", ct);
+        var entry = await sessions.TryGetEntryAsync<Session>($"session.{sessionId}", cancellationToken: ct);
+        return entry.Success ? entry.Value.Value : null;
+    }
 }
 ```
 
-This gives a simple distributed sequence without an external coordinator. For globally unique, sortable IDs that do not need a central counter, prefer [Snowflake ID generation](./snowflake-id.md).
+`GetStoreAsync` asks the server for the bucket each time. On a hot path, keep the store it returns: it can be reused and shared.
+
+Values are stored as JSON, with the same serializer as your NATS messages, so `long` numbers are written as strings. `byte[]` is written as base64 JSON but read back as raw bytes, so it does not round-trip: wrap it in a record.
+
+## Operations
+
+| Method | What it does |
+| --- | --- |
+| `GetEntryAsync<T>(key)` | Reads the value with its `Revision` and `Created` time |
+| `PutAsync(key, value)` | Writes, whatever is there. Last writer wins |
+| `CreateAsync(key, value)` | Writes only if the key does not exist or was deleted |
+| `UpdateAsync(key, value, revision)` | Writes only if nobody changed the key since `revision` |
+| `DeleteAsync(key)` | Deletes the value, keeps the history |
+| `PurgeAsync(key)` | Deletes the value and its history |
+| `GetKeysAsync()` | Lists all keys. Reads the whole bucket's keys, so not for hot paths |
+| `HistoryAsync<T>(key)` | Lists the kept versions of a key |
+| `WatchAsync<T>(...)` | [Reports changes](#watch-for-changes) |
+
+The writes return the new revision.
+
+### Missing keys and errors
+
+Each method above that reads or changes one key has a `Try` version, such as `TryGetEntryAsync`. It returns a result with `Success`, `Value` and `Error` instead of throwing. Use it when a missing key or a lost race is normal.
+
+| Exception, or `Error` | Meaning |
+| --- | --- |
+| `NatsKVKeyNotFoundException` | The key never existed, or has expired |
+| `NatsKVKeyDeletedException` | The key was deleted |
+| `NatsKVCreateException` | `CreateAsync`: the key already exists |
+| `NatsKVWrongLastRevisionException` | `UpdateAsync`: somebody else wrote first |
+| `NatsKVException`: `Key contains invalid characters` | See [key rules](#key-rules) |
+| `NatsJSApiException`: `stream not found` | The bucket does not exist |
+| `NatsJSApiException`: `message size exceeds maximum allowed` | The value is above `MaxValueSize` |
+
+A `Try` method can also return other errors, such as a timeout. Check `Error` before you treat a failure as "not found".
+
+## Change a value safely
+
+With `PutAsync`, two pods that read, change and write the same key can lose one of the changes. `UpdateAsync` prevents that: it only writes if the revision you read is still the latest. If not, read again and retry.
+
+For example, a counter that never gives out the same number twice:
+
+```csharp
+using CLOOPS.NATS;
+using NATS.Client.KeyValueStore;
+
+namespace YourApp.Services;
+
+public sealed class InvoiceNumbers(ICloopsNatsClient nats)
+{
+    private const string Key = "invoice.seq";
+
+    public async Task<long> NextAsync(CancellationToken ct)
+    {
+        var sequences = await nats.CreateKVContext().GetStoreAsync("sequences", ct);
+        await sequences.TryCreateAsync(Key, 0L, cancellationToken: ct); // does nothing if it exists
+
+        while (true)
+        {
+            var current = await sequences.GetEntryAsync<long>(Key, cancellationToken: ct);
+            var next = current.Value + 1;
+            var result = await sequences.TryUpdateAsync(Key, next, current.Revision, cancellationToken: ct);
+            if (result.Success)
+            {
+                return next;
+            }
+
+            if (result.Error is not NatsKVWrongLastRevisionException)
+            {
+                throw result.Error;
+            }
+        }
+    }
+}
+```
+
+A number is lost if the caller fails after getting it. The bucket must not have a `MaxAge`, or the counter starts again. If you only need unique, sortable IDs, use [Snowflake IDs](./snowflake-id.md), which need no shared counter.
+
+## Expiry
+
+- **Whole bucket:** set `MaxAge`. Each write starts the time again.
+- **One key:** set `LimitMarkerTTL` on the bucket (NATS server 2.11 or later) and pass a time to `CreateAsync`:
+
+```csharp
+var kv = nats.CreateKVContext();
+var tokens = await kv.CreateOrUpdateStoreAsync(
+    new NatsKVConfig("tokens") { LimitMarkerTTL = TimeSpan.FromMinutes(1) }, ct);
+await tokens.CreateAsync("reset.42", "abc", TimeSpan.FromMinutes(15), cancellationToken: ct);
+```
+
+Without `LimitMarkerTTL` this throws `This store does not support TTL`. `PutAsync` and `UpdateAsync` cannot set a time.
+
+Expiry is not exact: an expired key can stay readable for a few seconds. If that matters, store the end time in the value and check it.
+
+## Watch for changes
+
+`WatchAsync` first reports the current value, then every change, until you cancel it:
+
+```csharp
+var settings = await nats.CreateKVContext().GetStoreAsync("settings", ct);
+await foreach (var entry in settings.WatchAsync<string>("orders.>", cancellationToken: ct))
+{
+    if (entry.Operation == NatsKVOperation.Put)
+    {
+        logger.LogInformation("{Key} is now {Value}", entry.Key, entry.Value);
+    }
+    else
+    {
+        logger.LogInformation("{Key} was removed", entry.Key);
+    }
+}
+```
+
+The key can contain wildcards: `*` for one part, `>` for the rest. Leave it out to watch the whole bucket. Run the loop in a [background service](./background-processing.md). With `NatsKVWatchOpts` you can skip current values (`UpdatesOnly`) or deletes (`IgnoreDeletes`).
 
 ## Key rules
 
-> ⚠️ **A NATS KV key may contain only letters, digits and `-`, `_`, `=`, `/`, `.`** — it may not be
-> empty and may not start or end with `.`.
+> **A NATS KV key may contain only letters, digits and `-`, `_`, `=`, `/`, `.`.** It may not be empty, and may not start or end with `.`.
 >
-> **`:` is not allowed.** The Redis-style `service:resource` convention does not work here;
-> **`.` is the separator convention**: `tenant.123.profile`, `seq.invoices`.
->
-> **Bucket names are restricted more tightly still:** letters, digits, `_` and `-` only — **no dots**.
+> **`:` is not allowed.** Separate parts with `.`: `tenant.123.profile`, not `tenant:123:profile`.
 
-An invalid key surfaces as an opaque `NatsKVException` that does not name the key. When you compose
-a key from dynamic values, validate it first:
+NATS reports a bad key as `Key contains invalid characters`, without naming it. If part of the key is dynamic, check it first with `NatsKvKey`:
 
 ```csharp
 using CLOOPS.microservices;
 
-var key = $"tenant.{tenantId}.profile";
-NatsKvKey.Validate(key, nameof(key)); // ArgumentException names the key and the bad character
+var key = $"tenant{NatsKvKey.Separator}{tenantId}{NatsKvKey.Separator}profile";
+NatsKvKey.Validate(key, nameof(key)); // the ArgumentException names the key and the bad character
 await bucket.PutAsync(key, profile);
 ```
 
-The same rules apply to [distributed lock](./distributed-locks.md#lock-key-rules) keys, because a
-lock is just a KV entry.
+| Member | What it does |
+| --- | --- |
+| `Validate(key, paramName)` | Throws `ArgumentException` if the key is invalid |
+| `IsValid(key)` | Returns `true` or `false` |
+| `GetValidationError(key)` | Returns the explanation, or `null` if the key is valid |
+| `Separator` | `'.'` |
+| `AllowedCharactersDescription` | The allowed characters as text, for your own error messages |
 
-## Operational notes
+Lock names follow the [same rules](./distributed-locks.md#lock-key-rules).
 
-- **Buckets must exist** before `GetStoreAsync`. Create them with `CreateStoreAsync` / `CreateOrUpdateStoreAsync` on `KvContext` (or via your ops bootstrap).
-- **Key-only reads.** There is no query language — design keys so you can address values directly (`tenant.123.profile`, `seq.invoices`, …).
-- **Keep values small (< 4KB).** Larger documents belong in [NimbusDb](./nimbusdb.md); searchable masters belong in [Manticore](./manticore.md).
-- Reuse the injected client / `KvContext`; do not open a new NATS connection per call.
+## Watch it
 
-## Related
+Each KV call is a [span](./tracing.md) named after the bucket, such as `$KV.sessions publish`. There are no KV metrics. `nats kv ls sessions` lists the keys, and `nats kv get sessions <key>` shows a value.
 
-- [Data Persistence](./data-persistence.md) — choosing among SQL, KV, Manticore, NimbusDb, TigerBeetle, MinIO
-- [Distributed Locks](./distributed-locks.md) — KV-backed locks with leases
-- [Snowflake ID generation](./snowflake-id.md) — IDs without a shared counter
-- [Upstream NATS.Net KV](https://nats-io.github.io/nats.net/documentation/jetstream/kvstore.html)
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `KvContext` does not exist | It is only on the `CloopsNatsClient` class. On the injected `ICloopsNatsClient`, use `CreateKVContext()` |
+| `stream not found` | The bucket is missing, or was created in another NATS account |
+| `stream name already in use with a different configuration` | `CreateStoreAsync` with other settings. Use `CreateOrUpdateStoreAsync` |
+| `Invalid bucket name` | Bucket names cannot contain dots |
+| Permission errors | The NATS user needs access to `$KV.<bucket>.>`, and to `$JS.API.>` for the stream `KV_<bucket>` |
+
+`ICloopsNatsClient.SetupKVStoresAsync()` is not for your own buckets. It only opens the [`locks` bucket](./distributed-locks.md#setup).
+
+More: [NATS.Net KV documentation](https://nats-io.github.io/nats.net/documentation/jetstream/kvstore.html).
+
+---
+
+[Back to documentation index](./README.md)

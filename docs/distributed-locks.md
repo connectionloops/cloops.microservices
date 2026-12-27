@@ -1,470 +1,222 @@
 # Distributed Locks
 
-Distributed locks provide a mechanism to ensure that only one instance of your service can execute a critical section of code at a time, even when running multiple instances in a distributed environment. This is essential for preventing race conditions, duplicate processing, and ensuring data consistency across your microservices. Since these microservices are essentially distributed systems to perform locking we need a centralized system to keep track of locks. We use JetStream streams for this.
+A distributed lock lets one instance of your service do a piece of work while the others wait or skip it. Locks are stored in a NATS KV bucket, so every pod sees the same ones.
 
-## Overview
+Locks reduce duplicate work. They do not replace idempotency, see [What a lock does not guarantee](#what-a-lock-does-not-guarantee).
 
-The distributed locking system in `cloops.microservices` is built on top of NATS JetStream Key-Value stores. It provides:
+> This page describes `cloops.nats` 2.1.0 and later. The SDK brings 2.2.0. If your project pins an older version, or uses SDK 1.x, read [Older versions](#older-versions): there a lock is lost after about 30 seconds.
 
-- **Automatic lock renewal**: Locks are automatically renewed in the background to prevent expiration during long-running operations
-- **Automatic cleanup**: Locks are automatically released when the handle is disposed
-- **Retry mechanism**: Built-in retry logic with jittered backoff when acquiring locks
-- **Expired lock detection**: Automatically detects and steals expired locks from crashed instances
+## Setup
+
+Locks need `NATS_URL` and a KV bucket named `locks`. The SDK does not create it. Create it once per NATS account:
+
+```bash
+nats kv add locks
+```
+
+Don't set a TTL on the bucket; each lock already has its own expiry.
+
+If your NATS user has restricted permissions, it must be able to publish to `$KV.locks.>`, `$JS.API.STREAM.INFO.KV_locks` and `$JS.API.DIRECT.GET.KV_locks`, and to subscribe to its inbox (`_INBOX.>` by default).
+
+The bucket is opened on the first lock. To find out at startup that it is missing, call `await client.SetupKVStoresAsync(ct)` yourself, once NATS is connected.
+
+## Basic usage
+
+Inject `ICloopsNatsClient` and take the lock around the work:
+
+```csharp
+using CLOOPS.microservices;
+using CLOOPS.NATS;
+using Microsoft.Extensions.Logging;
+
+namespace YourApp.Services.Background;
+
+public sealed class NightlyReport(ICloopsNatsClient client, ILogger<NightlyReport> logger)
+    : CronBackgroundService("0 0 2 * * *", logger) // every day at 02:00
+{
+    protected override async Task RunAsync(CancellationToken ct)
+    {
+        await using var handle = await client.AcquireDistributedLockAsync("orders.nightly-report", ct: ct);
+        if (handle is null)
+        {
+            return; // another pod is doing it
+        }
+
+        // Stops the work on shutdown, and also when the lock is lost.
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(ct, handle.LockLost);
+        await BuildReportAsync(work.Token);
+    }
+
+    private static Task BuildReportAsync(CancellationToken ct) => Task.Delay(1000, ct); // your work
+}
+```
+
+Three things to remember:
+
+1. **`null` means someone else has the lock.** Skip the work, or try again later.
+2. **You hold the lock until you dispose the handle.** `await using` does that, also when the work throws.
+3. **Pass `handle.LockLost` to the work**, so it stops if the lock is lost.
+
+## API
+
+```csharp
+await using var handle = await client.AcquireDistributedLockAsync(
+    key: "orders.nightly-report",
+    timeout: TimeSpan.FromSeconds(2),
+    ownerId: "report-pod-1",
+    ct: ct);
+```
+
+Only `key` is required. The result is a `DistributedLockHandle?`.
+
+| Parameter | Meaning |
+| --- | --- |
+| `key` | Name of the lock. Must follow the [lock key rules](#lock-key-rules) |
+| `timeout` | How long to keep trying while someone else has the lock. Default 750 ms. Must be positive: `TimeSpan.Zero` returns `null` without trying |
+| `ownerId` | Stored with the lock, to see who has it. Default `{MachineName}:{ProcessId}` |
+| `ct` | Cancels the **acquisition only**. Once you have the lock, cancelling it does not release anything |
+
+What can happen:
+
+| Result | Meaning |
+| --- | --- |
+| A handle | You have the lock |
+| `null` | It was still taken when `timeout` ended |
+| An exception | NATS could not answer. This is not contention, so don't treat it as "someone else has it" |
+
+The usual exceptions:
+
+| Exception | Cause |
+| --- | --- |
+| `NatsJSApiException`: `stream not found` | The `locks` bucket is missing |
+| `NatsKVException`: `Key contains invalid characters` | The key breaks the [rules](#lock-key-rules) |
+| `TimeoutException` | NATS did not answer within 5 seconds, even if `timeout` is shorter |
+| `OperationCanceledException` | You cancelled `ct` while waiting |
+
+### `DistributedLockHandle`
+
+In namespace `CLOOPS.NATS.Locking`, which you only need to import to name the type.
+
+| Member | Meaning |
+| --- | --- |
+| `LockLost` | A `CancellationToken` that is cancelled when the lock is lost while you hold it. Releasing the lock yourself does not cancel it. A callback you register on it must not throw, or the process ends |
+| `DisposeAsync()` | Releases the lock. Never throws and can be called twice. If NATS cannot be reached within 2 seconds, the lock expires by itself instead |
+
+## How it works
+
+- A lock is a lease of 20 seconds. The handle renews it every 10 seconds in the background, and retries renewals that fail.
+- If a pod crashes, its lease runs out and another pod can take the lock within about 20 seconds.
+- `LockLost` is cancelled when another instance took or deleted the lock, or 18 seconds after the last successful renewal. That is 2 seconds before the lease ends, so well-behaved work has stopped by then.
+- Waiting callers try again every 50 to 500 ms. There is no queue, so the one that waited longest does not necessarily get the lock.
+- Locks are not re-entrant. Taking a key you already hold returns `null`, also in the same process.
+- A handle that is never disposed keeps the lock until the process exits.
+
+These times are fixed.
+
+## What a lock does not guarantee
+
+- **`LockLost` is a signal, not a fence.** Work that ignores the token keeps running, and so does a pod that is paused, for example by a long garbage collection. For a moment two instances can both believe they hold the lock.
+- **Pod clocks must be synchronised (NTP).** Whether a lease has ended is decided by comparing clocks of different machines. A pod whose clock is about 10 seconds ahead can take a lock that is still in use. From about 2 seconds, it can take the lock of a pod that lost contact with NATS before that pod has noticed.
+- **It is not "exactly once".** When one pod finishes and releases the lock, another can take it and do the work again.
+
+Work that must never happen twice needs its own guard: a unique constraint, a conditional update or an idempotency key.
 
 ## Lock key rules
 
-> ⚠️ **A lock key is a NATS KV key, and NATS KV keys may not contain `:`.**
+> **A lock key is a NATS KV key, and NATS KV keys may not contain `:`.**
 >
-> NATS accepts only these characters in a KV key: **letters, digits, and `-`, `_`, `=`, `/`, `.`**.
-> A key may not be empty and may not start or end with `.`.
+> Use only letters, digits and `-`, `_`, `=`, `/`, `.`. A key may not be empty, and may not start or end with `.`.
 >
-> **`.` is the separator convention.** Use `service.resource`, never the Redis-style `service:resource`.
+> **`.` is the separator.** Write `service.resource`, never the Redis-style `service:resource`.
 
-```cs
-// ✅ valid
-"my-service.nightly-cleanup"
-"cache-refresh.patients"
-"db-migrations.my.assembly"
+```text
+orders.nightly-cleanup      valid
+cache-refresh.customers     valid
 
-// ❌ invalid - AcquireDistributedLockAsync throws NatsKVException
-"my-service:nightly-cleanup"
-"cache refresh patients"   // spaces are not allowed either
+orders:nightly-cleanup      invalid, throws NatsKVException
+cache refresh customers     invalid, no spaces either
 ```
 
-This is easy to get wrong because Redis cache keys in the same codebase **do** use `:` (see
-[Caching → Key Structure](./caching.md#key-structure)). Cache keys and lock keys are different
-namespaces with different rules.
+This is easy to get wrong, because Redis cache keys in the same codebase **do** use `:` (see [cache key structure](./caching-advanced.md#key-structure)).
 
-If you build a lock key from something dynamic — a tenant id, an assembly name, a config value —
-validate it so you get an actionable error instead of an opaque `NatsKVException`:
+If part of the key is dynamic, such as a tenant ID, validate it to get a clear error:
 
-```cs
+```csharp
 using CLOOPS.microservices;
 
-var lockKey = $"my-service.{tenantId}";
+var lockKey = $"orders.{tenantId}";
 NatsKvKey.Validate(lockKey, nameof(lockKey));
-// ArgumentException: NATS KV key 'my-service.acme:eu' is invalid: character ':' at position 18
-// is not allowed. NATS KV keys may only contain letters, digits and '-', '_', '=', '/', '.'.
-// ':' is a Redis-style separator and is never valid in a NATS KV key; use '.' instead ...
+// ArgumentException: NATS KV key 'orders.acme:eu' is invalid: character ':' at position 11 is not allowed. ...
 ```
 
-`NatsKvKey` also exposes `IsValid(key)` and `GetValidationError(key)` when you would rather branch
-than throw.
+`NatsKvKey` has [more helpers](./kv.md#key-rules) that do not throw.
 
-> The **`ownerId`** argument is *not* a KV key — it is stored inside the lock document — so the
-> default `"{MachineName}:{ProcessId}"` and other `:`-bearing owner ids are fine.
+`ownerId` is not a key, so `:` is fine there.
 
-## Basic Usage
+## More patterns
 
-The simplest way to use distributed locks is to inject `ICloopsNatsClient` into your service and call `AcquireDistributedLockAsync`:
+### Wait longer for the lock
 
-```cs
-using CLOOPS.NATS;
-using Microsoft.Extensions.Hosting;
+If the work must happen, give `timeout` a larger value instead of writing a retry loop:
 
-namespace your.namespace.services.background;
-
-public class ScheduledTaskService : BackgroundService
-{
-    private readonly ICloopsNatsClient _client;
-    private readonly ILogger<ScheduledTaskService> _logger;
-
-    public ScheduledTaskService(ICloopsNatsClient client, ILogger<ScheduledTaskService> logger)
-    {
-        _client = client;
-        _logger = logger;
-    }
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            var handle = await _client.AcquireDistributedLockAsync(
-                "my-resource-key",
-                TimeSpan.FromMilliseconds(500),
-                ct: stoppingToken
-            );
-
-            if (handle is null)
-            {
-                // Lock acquisition failed - another instance holds it
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
-                continue;
-            }
-
-            await using (handle)
-            {
-                try
-                {
-                    // Critical section - only this instance can execute this code
-                    await PerformScheduledTask(stoppingToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error during scheduled task execution");
-                }
-            }
-            // Lock is automatically released here when handle is disposed
-        }
-    }
-
-    private async Task PerformScheduledTask(CancellationToken ct)
-    {
-        // Your critical code here
-        await Task.Delay(1000, ct);
-    }
-}
+```csharp
+await using var handle = await client.AcquireDistributedLockAsync(
+    "orders.rebuild-index",
+    TimeSpan.FromSeconds(30),
+    ct: ct);
 ```
 
-## API Reference
+### Several locks
 
-### AcquireDistributedLockAsync
+```csharp
+await using var from = await client.AcquireDistributedLockAsync("account.a", ct: ct);
+if (from is null) return;
 
-```cs
-Task<DistributedLockHandle?> AcquireDistributedLockAsync(
-    string key,
-    TimeSpan? timeout = null,
-    string? ownerId = null,
-    CancellationToken ct = default
-)
+await using var to = await client.AcquireDistributedLockAsync("account.b", ct: ct);
+if (to is null) return; // "account.a" is released here
+
+using var work = CancellationTokenSource.CreateLinkedTokenSource(ct, from.LockLost, to.LockLost);
+await TransferAsync(work.Token);
 ```
 
-#### Parameters
+Always take them in the same order everywhere, for example alphabetically. Otherwise two pods can each hold one lock and wait for the other.
 
-- **`key`** (required): A unique identifier for the lock. This should be descriptive and unique for the resource you're protecting (e.g., `"cljps.scheduling"`, `"database.migration"`). It is used verbatim as a NATS KV key, so it must follow the [lock key rules](#lock-key-rules) — letters, digits and `-`, `_`, `=`, `/`, `.` only, **no `:`**.
+## Older versions
 
-- **`timeout`** (optional): Maximum time to spend trying to acquire the lock. Defaults to `1.5 * AcquireRetryMaxDelay` (approximately 750ms). If the lock cannot be acquired within this time, the method returns `null`.
+`cloops.nats` 2.0.0 and earlier behave differently:
 
-- **`ownerId`** (optional): An identifier for the instance acquiring the lock. Defaults to `"{MachineName}:{ProcessId}"`. Useful for debugging and monitoring which instance holds a lock.
+- **The lock is lost after about 30 seconds**, because only the first renewal succeeds. Keep the work under 20 seconds.
+- `LockLost` does not exist.
+- Losing a race for a free lock **throws** `NatsKVCreateException` or `NatsKVWrongLastRevisionException` instead of returning `null`. Treat both as "not acquired".
 
-- **`ct`** (optional): Cancellation token to cancel the lock acquisition operation.
+Old and new versions can share a bucket, so you can upgrade services one at a time. A service keeps the old behaviour until it is upgraded. To upgrade, remove your own `cloops.nats` reference or raise it to 2.1.0.
 
-#### Return Value
+## Watch it
 
-- **`DistributedLockHandle?`**: Returns a `DistributedLockHandle` if the lock was successfully acquired, or `null` if the lock could not be acquired within the timeout period.
+The SDK logs nothing and has no metric when you take or lose a lock, so log it yourself if it matters. Each lock operation is a [span](./tracing.md) named `$KV.locks publish` or similar.
 
-#### Important Notes
+To see who has a lock, read it. `owner` is the `ownerId`, by default the pod name and process ID:
 
-- The lock handle implements `IAsyncDisposable` and **must** be disposed using `await using` to ensure proper cleanup
-- If you don't dispose the handle, the lock will eventually expire (default: 20 seconds), but it's best practice to always dispose it explicitly
-- The lock is automatically renewed in the background while you hold the handle
-
-## Common Patterns
-
-### Pattern 1: Scheduled Background Tasks
-
-Use distributed locks to ensure only one instance runs scheduled tasks (e.g., cron jobs):
-
-```cs
-protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-{
-    var cronExpression = Util.GetCronExpression("0 */5 * * * *"); // Every 5 minutes
-
-    while (!stoppingToken.IsCancellationRequested)
-    {
-        try
-        {
-            // Wait until next scheduled time
-            if (!await cronExpression.AwaitUntilNextOccurrenceAsync(
-                _logger,
-                "0 */5 * * * *",
-                "ScheduledTaskService",
-                stoppingToken))
-            {
-                continue;
-            }
-
-            // Try to acquire lock
-            var handle = await _client.AcquireDistributedLockAsync(
-                "scheduled.task.key",
-                TimeSpan.FromMilliseconds(500),
-                ct: stoppingToken
-            );
-
-            if (handle is null)
-            {
-                // Another instance is running the task
-                _logger.LogDebug("Scheduled task already running on another instance");
-                continue;
-            }
-
-            await using (handle)
-            {
-                try
-                {
-                    await RunScheduledTask(stoppingToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error executing scheduled task");
-                }
-            }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            break;
-        }
-    }
-}
+```bash
+nats kv get locks orders.nightly-report
 ```
 
-### Pattern 2: Retry on Lock Failure
-
-If you need to retry acquiring a lock with exponential backoff:
-
-```cs
-private async Task<bool> TryAcquireLockWithRetry(string lockKey, CancellationToken ct)
-{
-    var maxRetries = 5;
-    var baseDelay = TimeSpan.FromSeconds(1);
-
-    for (int attempt = 0; attempt < maxRetries; attempt++)
-    {
-        var handle = await _client.AcquireDistributedLockAsync(
-            lockKey,
-            TimeSpan.FromMilliseconds(500),
-            ct: ct
-        );
-
-        if (handle is not null)
-        {
-            // Store handle for later use or use it immediately
-            return true;
-        }
-
-        // Exponential backoff: 1s, 2s, 4s, 8s, 16s
-        var delay = TimeSpan.FromMilliseconds(baseDelay.TotalMilliseconds * Math.Pow(2, attempt));
-        _logger.LogWarning("Failed to acquire lock {LockKey} on attempt {Attempt}, retrying in {Delay}ms",
-            lockKey, attempt + 1, delay.TotalMilliseconds);
-
-        await Task.Delay(delay, ct);
-    }
-
-    return false;
-}
-```
-
-### Pattern 3: Long-Running Operations
-
-For operations that may take a long time, the lock will automatically renew itself:
-
-```cs
-var handle = await _client.AcquireDistributedLockAsync(
-    "long.running.operation",
-    TimeSpan.FromSeconds(5),  // Longer timeout for initial acquisition
-    ct: stoppingToken
-);
-
-if (handle is null)
-{
-    _logger.LogWarning("Could not acquire lock for long-running operation");
-    return;
-}
-
-await using (handle)
-{
-    // This operation might take 10 minutes
-    // The lock will automatically renew every 10 seconds
-    // Lock lease duration is 20 seconds, so we have a 10-second safety margin
-    await ProcessLargeDataset(stoppingToken);
-}
-```
-
-### Pattern 4: Multiple Resource Locks
-
-You can acquire multiple locks independently:
-
-```cs
-var lock1 = await _client.AcquireDistributedLockAsync("resource-a", ct: ct);
-var lock2 = await _client.AcquireDistributedLockAsync("resource-b", ct: ct);
-
-if (lock1 is null || lock2 is null)
-{
-    // Release any acquired locks
-    if (lock1 is not null) await lock1.DisposeAsync();
-    if (lock2 is not null) await lock2.DisposeAsync();
-
-    _logger.LogWarning("Could not acquire all required locks");
-    return;
-}
-
-await using (lock1)
-await using (lock2)
-{
-    // Both resources are locked
-    await ProcessWithMultipleResources(ct);
-}
-```
-
-> ⚠️ **Warning**: Be careful with multiple locks to avoid deadlocks. Always acquire locks in the same order across your codebase, or use a timeout and release strategy.
-
-## How It Works
-
-### Lock Acquisition
-
-1. The system attempts to create a lock entry in the NATS KV store
-2. If the lock already exists, it checks if it's expired
-3. If expired, it attempts to "steal" the lock using compare-and-swap (CAS) operations
-4. If not expired, it retries with jittered backoff
-5. The process continues until the lock is acquired or the timeout is reached
-
-### Lock Renewal
-
-- Once acquired, the lock handle automatically starts a background renewal loop
-- The lock is renewed every 10 seconds (default `RenewInterval`)
-- The lock lease duration is 20 seconds (default `LeaseDuration`)
-- This provides a 10-second safety margin in case of network issues
-
-### Lock Release
-
-- Locks are automatically released when the `DistributedLockHandle` is disposed
-- The release uses compare-and-swap to ensure you only release your own lock
-- If the lock has already been stolen or expired, the release is treated as successful
-
-### Expired Lock Detection
-
-- Locks have a lease duration (default: 20 seconds)
-- If an instance crashes while holding a lock, the lock will expire after the lease duration
-- Other instances can then acquire the lock by detecting the expiration and stealing it
-
-## Configuration
-
-The distributed lock system uses the following default configuration (via `KvDistributedLockOptions`):
-
-- **Bucket Name**: `"locks"` (NATS KV bucket name)
-- **Lease Duration**: `20 seconds` (how long the lock is valid before expiration)
-- **Renew Interval**: `10 seconds` (how often to renew the lock)
-- **Acquire Retry Base Delay**: `50ms` (minimum delay between retry attempts)
-- **Acquire Retry Max Delay**: `500ms` (maximum delay between retry attempts)
-- **Owner ID**: `"{MachineName}:{ProcessId}"` (default identifier for the lock owner)
-
-These defaults are suitable for most use cases. The automatic renewal ensures that long-running operations won't lose their locks, while the retry mechanism with jitter helps prevent thundering herd problems.
-
-## Best Practices
-
-1. **Always use `await using`**: Always dispose lock handles using `await using` to ensure proper cleanup:
-
-   ```cs
-   var handle = await _client.AcquireDistributedLockAsync("key", ct: ct);
-   if (handle is null) return;
-
-   await using (handle)
-   {
-       // Your critical code
-   }
-   ```
-
-2. **Handle null returns**: Always check if the lock acquisition returned `null` and handle it appropriately:
-
-   ```cs
-   if (handle is null)
-   {
-       // Another instance has the lock
-       // Decide: retry, skip, or fail
-       return;
-   }
-   ```
-
-3. **Use descriptive, dot-separated lock keys**: Use clear, hierarchical names joined with `.` (see [lock key rules](#lock-key-rules)):
-
-   ```cs
-   // Good
-   "cljps.scheduling"
-   "database.migration.v1"
-   "cache.warmup.users"
-
-   // Bad - not descriptive
-   "lock1"
-   "temp"
-   "x"
-
-   // Broken - ':' is not a legal NATS KV key character; this throws NatsKVException
-   "cljps:scheduling"
-   ```
-
-4. **Set appropriate timeouts**: Use longer timeouts for operations that may take time to acquire the lock:
-
-   ```cs
-   // Quick operation - short timeout
-   var handle = await _client.AcquireDistributedLockAsync(
-       "quick.task",
-       TimeSpan.FromMilliseconds(500),
-       ct: ct
-   );
-
-   // Important operation - longer timeout
-   var handle = await _client.AcquireDistributedLockAsync(
-       "critical.migration",
-       TimeSpan.FromSeconds(5),
-       ct: ct
-   );
-   ```
-
-5. **Use owner IDs for debugging**: Specify custom owner IDs to make it easier to identify which instance holds a lock:
-
-   ```cs
-   var handle = await _client.AcquireDistributedLockAsync(
-       "scheduled.task",
-       ownerId: $"{Environment.MachineName}:scheduler-service",
-       ct: ct
-   );
-   ```
-
-6. **Respect cancellation tokens**: Always pass cancellation tokens to allow graceful shutdown:
-
-   ```cs
-   var handle = await _client.AcquireDistributedLockAsync(
-       "task",
-       ct: stoppingToken  // Allows service to shut down gracefully
-   );
-   ```
-
-7. **Don't hold locks too long**: While locks auto-renew, try to keep critical sections as short as possible to reduce contention.
-
-8. **Handle exceptions in critical sections**: Wrap your critical code in try-catch to ensure the lock is released even if an exception occurs:
-
-   ```cs
-   await using (handle)
-   {
-       try
-       {
-           await CriticalOperation(ct);
-       }
-       catch (Exception ex)
-       {
-           _logger.LogError(ex, "Error in critical operation");
-           // Lock will still be released by dispose
-       }
-   }
-   ```
+To take it away from a stuck pod, delete it with `nats kv del locks orders.nightly-report`. The holder's `LockLost` is cancelled at its next renewal, within about 10 seconds.
 
 ## Troubleshooting
 
-### Lock Acquisition Always Returns Null
+| Problem | Check |
+| --- | --- |
+| Always `null` | Is another pod holding the lock, or did one crash in the last 20 seconds? Is a handle never disposed? |
+| Throws on every call | Does the `locks` bucket exist? Is NATS connected? Does the key follow the [rules](#lock-key-rules)? |
+| `LockLost` fires | The pod could not reach NATS, was paused, or a pod with a fast clock took the lock |
+| The work runs on several pods at once | Do all pods use the same key and the same NATS account? Is `null` handled? Are all of them on `cloops.nats` 2.1.0 or later? |
 
-- **Check if another instance is holding the lock**: Another instance might be running and holding the lock
-- **Check NATS connectivity**: Ensure your NATS connection is working properly
-- **Increase timeout**: The default timeout might be too short for your use case
-- **Check for expired locks**: If an instance crashed, wait for the lease duration (20 seconds) before the lock can be acquired
+## Related documentation
 
-### Lock Expires Unexpectedly
-
-- **Check network connectivity**: Network issues can prevent lock renewal
-- **Check NATS server health**: Ensure the NATS server is running and accessible
-- **Review lease duration**: The default 20-second lease might be too short for very long operations
-
-### Multiple Instances Running the Same Task
-
-- **Verify lock key uniqueness**: Ensure all instances use the same lock key
-- **Check lock acquisition logic**: Ensure you're checking for `null` and handling it correctly
-- **Review timeout values**: Very short timeouts might cause all instances to fail to acquire the lock
-
-## Related Documentation
-
-- [NATS KV](./kv.md) - Underlying KV store, OCC patterns, and when to use raw KV vs locks
-- [Services](./services.md) - Learn about background services where distributed locks are commonly used
-- [Making API Calls](./api.calls.md) - See how `ICloopsNatsClient` is used in other contexts
-- [NATS Client Documentation](../cloops.nats/docs/CurrentFunctionality.md) - Detailed technical documentation on the underlying NATS client
+- [Background jobs](./background-jobs.md#multi-replica-jobs): one pod per run
+- [NATS KV](./kv.md): the store underneath, and when to use it directly
+- [cloops.nats documentation](https://github.com/connectionloops/cloops.nats/blob/main/docs/CurrentFunctionality.md)
 
 ---
 

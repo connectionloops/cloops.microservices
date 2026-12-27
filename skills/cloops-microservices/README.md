@@ -1,6 +1,6 @@
 # cloops-microservices skill
 
-An installable [Agent Skill](https://cursor.com/docs/skills) that gives coding agents the `cloops.microservices` SDK documentation index, including consumer interceptor and exception-handler guidance, with absolute links back to the source docs.
+An installable [Agent Skill](https://cursor.com/docs/skills) that gives coding agents the `cloops.microservices` SDK documentation index, from consumers and persistence to background work, feature flags and observability, with absolute links back to the source docs.
 
 ## Install
 
@@ -16,4 +16,4 @@ Installing a skill copies its `SKILL.md` onto the user's machine, away from this
 
 ## Updating
 
-When docs are added or renamed under `/docs`, update the Documentation Index in `SKILL.md` to match.
+When docs are added or renamed under `/docs`, update the Documentation Index in `SKILL.md` and in `docs/README.md` to match.

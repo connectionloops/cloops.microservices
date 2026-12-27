@@ -1,693 +1,293 @@
-# Registering Your First NATS Consumer
+# NATS Consumers
 
-## What is cloops.microservices?
+A consumer is a method that receives NATS messages. You mark it with `[NatsConsumer]`, and the SDK subscribes, reads the payload, runs it and settles the message.
 
-At its core, `cloops.microservices` is a framework that helps you build microservices as a set of NATS subscriptions that respond to incoming messages on NATS subjects. Instead of manually managing NATS connections, subscriptions, and message handling, `cloops.microservices` helps you define these subscriptions cleanly and reduces undifferentiated work.
+New here? Start with [Your first consumer](./first-consumer.md). This page is the reference.
 
-The framework automatically:
-
-- Discovers and registers your controller classes and consumer methods
-- Manages NATS connections and lifecycle
-- Handles message deserialization
-- Provides dependency injection for your controllers and services
-- Manages queue groups for load balancing or broadcasting
-- Handles acknowledgments and error responses
-- Runs registered consumer interceptors before controller handlers
-- Routes handler exceptions through registered consumer exception handlers so they can return a `NatsAck` accordingly.
-
-You simply define controller classes with methods decorated with the `[NatsConsumer]` attribute, and the framework handles the rest.
-
-## Your First NATS Consumer
-
-Let's create a simple health check consumer that responds to health check requests. This example demonstrates the separation of concerns: controllers handle NATS messages, while services contain pure business logic.
-
-### Step 1: Create a Controller Class
-
-First, create a controller class in a namespace ending with `Controllers`. This is required for the framework to automatically discover and register your controller.
-
-```cs
+```csharp
 using CLOOPS.NATS.Attributes;
-using CLOOPS.NATS.Messages;
 using CLOOPS.NATS.Meta;
-using Microsoft.Extensions.Logging;
 using NATS.Client.Core;
-using your.namespace.services;
+using YourApp.Messages;
+using YourApp.Services;
 
-namespace your.namespace.controllers;
+namespace YourApp.Controllers;
 
-public class HealthController
+public class OrderController(OrderService orders)
 {
-    private readonly ILogger<HealthController> _logger;
-    private readonly AppSettings _appSettings;
-    private readonly HealthService _healthService;
+    // Core NATS: someone asks and waits for the answer.
+    [NatsConsumer("orders.get")]
+    public async Task<NatsAck> Get(NatsMsg<GetOrder> msg, CancellationToken ct = default)
+        => new NatsAck(true, await orders.GetAsync(msg.Data!.OrderId, ct));
 
-    public HealthController(ILogger<HealthController> logger, AppSettings appSettings, HealthService healthService)
+    // JetStream: the message is stored, and delivered again until it is handled.
+    [NatsConsumer("orders.created", "billing", MaxAttempts = 5, RetryBackoff = "1s,5s,30s")]
+    public async Task<NatsAck> Created(NatsMsg<OrderCreated> msg, CancellationToken ct = default)
     {
-        _logger = logger;
-        _appSettings = appSettings;
-        _healthService = healthService;
-    }
-
-    [NatsConsumer(_subject: "health.your.service")]
-    public async Task<NatsAck> GetHealth(NatsMsg<string> msg, CancellationToken ct = default)
-    {
-        _logger.LogDebug("Health check requested");
-
-        // Call service to get health status (returns pure C# object)
-        var healthStatus = _healthService.GetHealthStatus();
-
-        var reply = new HealthReply
-        {
-            Status = new()
-            {
-                ["appName"] = _appSettings.AssemblyName,
-                ["appStatus"] = healthStatus.Status,
-                ["responder"] = $"{_appSettings.AssemblyName}:{Environment.MachineName}"
-            }
-        };
-
-        return new NatsAck(_isAck: true, _reply: reply);
-    }
-}
-```
-
-### Step 1b: Create a Service Class (Optional but Recommended)
-
-Services contain your business logic and return pure C# objects (no NATS wrappers). This separation allows services to be reused and tested independently.
-
-```cs
-using Microsoft.Extensions.Logging;
-
-namespace your.namespace.services;
-
-public class HealthService
-{
-    private readonly ILogger<HealthService> _logger;
-    private readonly AppSettings _appSettings;
-
-    public HealthService(ILogger<HealthService> logger, AppSettings appSettings)
-    {
-        _logger = logger;
-        _appSettings = appSettings;
-    }
-
-    // Returns pure C# object - no NATS wrappers
-    public HealthStatus GetHealthStatus()
-    {
-        return new HealthStatus
-        {
-            Status = "ok",
-            Timestamp = DateTimeOffset.UtcNow
-        };
-    }
-}
-
-public class HealthStatus
-{
-    public string Status { get; set; }
-    public DateTimeOffset Timestamp { get; set; }
-}
-```
-
-### Step 2: Understanding the Consumer Method Signature
-
-Your consumer method in a controller must follow this pattern:
-
-1. **Return Type**: Must return `Task<NatsAck>` or `NatsAck`
-2. **Parameters**:
-   - First parameter: `NatsMsg<T>` where `T` is the type of your message payload
-   - Second parameter (optional): `CancellationToken ct = default`
-3. **Attribute**: The method must be decorated with `[NatsConsumer]` attribute
-4. **Location**: The method must be in a class within a namespace ending with `Controllers`
-
-### Step 3: The NatsAck Response
-
-The `NatsAck` class is used to acknowledge message processing:
-
-- `_isAck: true` - Acknowledges the message (success)
-- `_isAck: false` - Negatively acknowledges the message (failure, will be redelivered)
-- `_reply: replyObject` - Optional reply message to send back to the requester
-
-### Step 4: Understanding the Architecture
-
-The framework follows a **separation of concerns** pattern similar to REST frameworks like Spring and ASP.NET:
-
-- **Controllers** handle NATS messages: They receive `NatsMsg<T>` wrappers and return `NatsAck` responses
-- **Services** contain business logic: They work with pure C# objects (no NATS wrappers) and can be easily tested and reused
-
-This separation provides several benefits:
-
-- Services can be unit tested without NATS infrastructure
-- Services can be reused across different controllers or even non-NATS contexts
-- Clear separation between transport layer (controllers) and business logic (services)
-- Alignment with familiar patterns from REST frameworks
-
-### Step 5: Run Your Application
-
-Once you've created your controller, the framework will automatically:
-
-1. Discover the controller class (because it's in a namespace ending with `Controllers`)
-2. Register it with dependency injection
-3. Discover any `[NatsConsumer]` methods in the controller
-4. Subscribe to the NATS subjects (e.g., `health.your.service`)
-5. Process incoming messages automatically
-
-That's it! Your consumer is now ready to receive and process messages.
-
-## Consumer Interceptors
-
-Consumer interceptors are platform-level hooks that run before a `[NatsConsumer]` handler receives a message. They are useful for cross-cutting workflows that apply to many consumers, such as AuthZ, tenant checks, request normalization, audit enrichment, and header validation.
-
-Interceptors are resolved from dependency injection and run in the same order they are registered. Each interceptor can inspect the typed `NatsMsg<T>`, subject, headers, raw body bytes, and handler metadata. It can also replace the payload or full message before the next interceptor and final handler run.
-
-If an interceptor rejects a message, the handler is not called.
-
-#### What happens on reject
-
-| Transport               | Default reject behavior                                         | Optional retry                                            | Optional reply                     | What the requester gets                                                                                                                            |
-| ----------------------- | --------------------------------------------------------------- | --------------------------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **JetStream (durable)** | Message is terminated (`AckTerminate`) so it is not redelivered | `Reject(..., shouldRetryDelivery: true)` sends a `Nak`    | Ignored                            | JetStream rejection only affects delivery/ack semantics                                                                                            |
-| **Core NATS**           | Message is discarded; handler never runs                        | `shouldRetryDelivery` is ignored (Core has no redelivery) | `Reject(..., reply: errorPayload)` | For request/reply with `reply`: requester receives that payload. Without `reply` (or no `ReplyTo`): nothing — requester times out on request/reply |
-
-For Core request/reply AuthZ failures, prefer rejecting with an explicit reply so callers get a typed error instead of a timeout:
-
-```cs
-return NatsConsumerInterceptorResult.Reject(
-    reason: $"User {userId} cannot register patients in location {msg.Data.LId}",
-    reply: new AuthzError
-    {
-        Code = "FORBIDDEN",
-        Message = "User is not allowed to register patients in this location"
-    });
-```
-
-`reply` is optional. Omit it for fire-and-forget / pub-sub subjects where no response is expected. Core message validation failures still drop silently with no reply (malformed payload is not treated as an intentional AuthZ response).
-
-### Register an Interceptor
-
-Register interceptors during application startup:
-
-```cs
-using CLOOPS.NATS;
-
-builder.Services.AddNatsConsumerInterceptor<LocationAuthorizationInterceptor>();
-```
-
-You can register multiple interceptors:
-
-```cs
-builder.Services.AddNatsConsumerInterceptor<AuthenticationInterceptor>();
-builder.Services.AddNatsConsumerInterceptor<LocationAuthorizationInterceptor>();
-builder.Services.AddNatsConsumerInterceptor<AuditEnvelopeInterceptor>();
-```
-
-These run in the registration order shown above.
-
-### AuthZ Example
-
-This interceptor checks whether the calling user can register a patient for the `l_id` present in the message body. It also demonstrates how an interceptor can modify the payload before the handler receives it.
-
-```cs
-using CLOOPS.NATS;
-using NATS.Client.Core;
-
-public sealed class LocationAuthorizationInterceptor : INatsConsumerInterceptor
-{
-    private readonly LocationAuthorizationService _authz;
-
-    public LocationAuthorizationInterceptor(LocationAuthorizationService authz)
-    {
-        _authz = authz;
-    }
-
-    public async ValueTask<NatsConsumerInterceptorResult> InterceptAsync(
-        NatsConsumerInterceptorContext context,
-        CancellationToken ct = default)
-    {
-        if (context.PayloadType != typeof(RegisterPatientRequest))
-            return NatsConsumerInterceptorResult.Continue();
-
-        var msg = context.GetMessage<RegisterPatientRequest>();
-        var userId = msg.Headers?["x-user-id"].FirstOrDefault();
-
-        if (string.IsNullOrWhiteSpace(userId) || msg.Data is null)
-            return NatsConsumerInterceptorResult.Reject(
-                reason: "Missing user or patient registration payload",
-                reply: new AuthzError { Code = "UNAUTHORIZED", Message = "Missing user or patient registration payload" });
-
-        var isAllowed = await _authz.CanRegisterPatientAsync(userId, msg.Data.LId, ct);
-        if (!isAllowed)
-            return NatsConsumerInterceptorResult.Reject(
-                reason: $"User {userId} cannot register patients in location {msg.Data.LId}",
-                reply: new AuthzError
-                {
-                    Code = "FORBIDDEN",
-                    Message = $"User {userId} cannot register patients in location {msg.Data.LId}"
-                });
-
-        var normalized = msg.Data with
-        {
-            LId = msg.Data.LId.Trim().ToUpperInvariant()
-        };
-
-        context.ReplaceData(normalized);
-        return NatsConsumerInterceptorResult.Continue();
-    }
-}
-
-public sealed record RegisterPatientRequest(string PatientId, string LId, string Name);
-
-public sealed class AuthzError
-{
-    public string Code { get; set; } = "";
-    public string Message { get; set; } = "";
-}
-```
-
-The consumer receives the normalized payload only if the interceptor authorizes it:
-
-```cs
-[NatsConsumer("patients.register")]
-public async Task<NatsAck> RegisterPatient(NatsMsg<RegisterPatientRequest> msg, CancellationToken ct = default)
-{
-    await _patientService.RegisterAsync(msg.Data!, ct);
-    return new NatsAck(true);
-}
-```
-
-## Consumer Exception Handlers
-
-Consumer exception handlers are platform-level hooks that run **after** a `[NatsConsumer]` handler throws. They complement interceptors:
-
-| Hook                            | When it runs             | Typical use                                                 |
-| ------------------------------- | ------------------------ | ----------------------------------------------------------- |
-| `INatsConsumerInterceptor`      | Before the handler       | AuthZ, tenant checks, payload normalization                 |
-| `INatsConsumerExceptionHandler` | After the handler throws | Map domain/unexpected exceptions to a typed `NatsAck` reply |
-
-Exception handlers are resolved from dependency injection and run in registration order. Each handler receives the thrown exception (unwrapped from reflection wrappers), the typed message, subject, headers, raw body bytes, and handler metadata. Return a `NatsAck` to apply that response, or `null` to let the next registered handler try. If every handler returns `null` (or none are registered), the platform keeps the previous default: log the error and rethrow with the original stack trace, leaving the JetStream message unacked and therefore retryable.
-
-`OperationCanceledException` during host shutdown is never converted into a `NatsAck`.
-
-#### What happens when an exception handler returns a `NatsAck`
-
-| Transport               | `IsAcknowledged = true`              | `IsAcknowledged = false`, retry | `IsAcknowledged = false`, no retry | Optional `Reply`                        |
-| ----------------------- | ------------------------------------ | ------------------------------- | ---------------------------------- | --------------------------------------- |
-| **JetStream (durable)** | `AckAsync`                           | `NakAsync`                      | `AckTerminateAsync`                | Ignored                                 |
-| **Core NATS**           | Success path (no redelivery concept) | Same (no redelivery)            | Same                               | Sent when inbound message has `ReplyTo` |
-
-For Core request/reply failures, return an acknowledged error payload in `Reply` so callers get a typed error instead of a timeout.
-
-#### Mapping an exception never hides it
-
-Handling an exception changes the **delivery outcome**, not the **error rate**. Whichever row of the table above applies, the platform also:
-
-| Concern              | Behavior                                                                                                                                                       |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Logging**          | Logs the original exception at `Warning` with the failing controller method, the exception handler that claimed it, and the resulting ack flags                |
-| **Metrics**          | Records the invocation as `fail`, even when the exception handler chose `IsAcknowledged = true`                                                                |
-| **Ack semantics**    | Applies exactly what the returned `NatsAck` asked for — the failure metric does not change what NATS is told                                                   |
-| **Returned ack**     | Carries `IsExceptionMapped = true`, `MappedException` (the original exception), and `MappedByHandlerType` (the handler that mapped it)                         |
-| **Broken handlers**  | If an exception handler itself throws, that failure is logged at `Error` and the next registered handler runs; the original exception is never lost or replaced |
-
-This means a catch-all exception handler cannot silently turn production errors into green dashboards: acknowledged-but-failed invocations still show up in your error rate and in the logs.
-
-### Register an Exception Handler
-
-```cs
-using CLOOPS.NATS;
-
-builder.Services.AddNatsConsumerExceptionHandler<DomainExceptionHandler>();
-```
-
-You can register multiple handlers; they run in registration order and the first non-null `NatsAck` wins:
-
-```cs
-builder.Services.AddNatsConsumerExceptionHandler<ValidationExceptionHandler>();
-builder.Services.AddNatsConsumerExceptionHandler<DomainExceptionHandler>();
-```
-
-### Mapping Example
-
-```cs
-using CLOOPS.NATS;
-using CLOOPS.NATS.Meta;
-
-public sealed class DomainExceptionHandler : INatsConsumerExceptionHandler
-{
-    public ValueTask<NatsAck?> HandleExceptionAsync(
-        NatsConsumerExceptionContext context,
-        CancellationToken ct = default)
-    {
-        return context.Exception switch
-        {
-            ArgumentException arg => ValueTask.FromResult<NatsAck?>(
-                new NatsAck(
-                    _isAck: true,
-                    _reply: new ErrorReply { Code = "BAD_REQUEST", Message = arg.Message },
-                    _shouldRetryDelivery: false)),
-
-            TimeoutException timeout => ValueTask.FromResult<NatsAck?>(
-                new NatsAck(
-                    _isAck: false,
-                    _reply: new ErrorReply { Code = "TIMEOUT", Message = timeout.Message },
-                    _shouldRetryDelivery: true)),
-
-            // Decline so another handler (or platform default) can take over.
-            _ => ValueTask.FromResult<NatsAck?>(null)
-        };
-    }
-}
-
-public sealed class ErrorReply
-{
-    public string Code { get; set; } = "";
-    public string Message { get; set; } = "";
-}
-```
-
-With this registered, controllers can throw domain exceptions instead of wrapping every body in try/catch; the platform converts handled exceptions into the returned `NatsAck` while still logging and counting them as failures.
-
-### Delivery Context (JetStream vs Core)
-
-Both context types expose read-only delivery information so a handler can tell which transport it is on and how many times the message has been attempted:
-
-| Member                    | Type                                 | Notes                                                                          |
-| ------------------------- | ------------------------------------ | ------------------------------------------------------------------------------ |
-| `IsJetStream`             | `bool`                               | `false` means Core NATS, where `ShouldRetryDelivery` is ignored and `Reply` is honoured |
-| `JetStream`               | `NatsConsumerJetStreamMetadata?`     | `null` on Core NATS                                                            |
-| `JetStream.NumDelivered`  | `ulong`                              | Delivery attempt number, starting at 1                                         |
-| `JetStream.IsRedelivery`  | `bool`                               | `NumDelivered > 1`                                                             |
-| `JetStream.NumPending`    | `ulong`                              | Messages still pending for the consumer                                        |
-| `JetStream.StreamSequence` / `ConsumerSequence` | `ulong`        | Sequence numbers, useful as correlation keys in logs                           |
-| `JetStream.Timestamp`     | `DateTimeOffset`                     | When the message was stored in the stream                                      |
-| `JetStream.Stream` / `Consumer` / `Domain` | `string` / `string?`| Where the message came from                                                    |
-
-```cs
-logger.LogWarning(
-    "Order {Seq} failed on attempt {Attempt}",
-    context.JetStream?.StreamSequence,
-    context.JetStream?.NumDelivered ?? 1);
-```
-
-> **This is observability, not policy.** Retry budgets and dead-letter routing stay in stream and consumer configuration owned by the control plane. `MaxDeliver` is not carried on the message, so you cannot derive "is this the final attempt" from `NumDelivered`. For terminal escalation, subscribe to JetStream's `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES` advisory instead of hard-coding the retry limit in application code.
-
-### Unit Testing Your Handlers
-
-`NatsConsumerExceptionContext` and `NatsConsumerInterceptorContext` have public constructors, so you can test your mapping logic directly without a NATS server or a running host:
-
-```cs
-[Fact]
-public async Task MapsArgumentExceptionToBadRequest()
-{
-    var context = new NatsConsumerExceptionContext(
-        matchedSubject: "orders.created",
-        payloadType: typeof(Order),
-        handlerType: typeof(OrderController),
-        handlerMethod: typeof(OrderController).GetMethod(nameof(OrderController.CreateOrder))!,
-        message: new NatsMsg<Order>(
-            subject: "orders.created",
-            replyTo: "reply.inbox",
-            size: 0,
-            headers: null,
-            data: new Order { Id = 1 },
-            connection: null!,
-            flags: default),
-        exception: new ArgumentException("bad order"),
-        rawData: null);
-
-    var ack = await new DomainExceptionHandler().HandleExceptionAsync(context);
-
-    Assert.True(ack!.IsAcknowledged);
-    Assert.Equal("BAD_REQUEST", ((ErrorReply)ack.Reply!).Code);
-}
-```
-
-The `message` argument must be a `NatsMsg<T>` matching `payloadType`, otherwise the constructor throws `ArgumentException`.
-
-## NatsConsumerAttribute Options
-
-The `[NatsConsumer]` attribute provides several options to configure your consumer:
-
-### Basic Parameters
-
-```cs
-[NatsConsumer(
-    _subject: "your.subject.here",
-    _consumerId: null,              // Optional: For JetStream durable consumers
-    _QueueGroupName: ""             // Optional: Queue group name for load balancing
-)]
-```
-
-### Parameter Details
-
-#### `_subject` (Required)
-
-The NATS subject you want to listen to. This is the channel where messages will be published.
-
-- **Wildcards are supported**: You can use `*` (single token) and `>` (multi-token) wildcards
-- **Examples**:
-  - `"orders.process"` - Exact match
-  - `"orders.*"` - Matches `orders.new`, `orders.cancel`, etc.
-  - `"orders.>"` - Matches `orders.new`, `orders.cancel.refund`, etc.
-
-> 📖 **Learn more**: Read [NATS wildcards documentation](https://docs.nats.io/nats-concepts/subjects#wildcards) for details.
-
-#### `_consumerId` (Optional)
-
-Durable Consumer ID for JetStream consumers. When specified:
-
-- The consumer becomes **durable** (persists across restarts)
-- The sender and recipient can be temporally decoupled.
-- Messages are persisted and can be replayed
-- The consumer ID must exist in your JetStream configuration
-
-> ⚠️ **Note**: If you don't specify `_consumerId`, the consumer is a **core NATS subscription** (non-durable).
-
-#### `_QueueGroupName` (Optional)
-
-NATS Queue Group Name for load balancing. This parameter:
-
-- Only valid for **core subscriptions** (non-durable consumers)
-- For durable subscriptions, queue groups are controlled through the `ConsumerId`
-- If omitted, an empty string is used (which still enables load balancing)
-
-### Queue Group Name Placeholders
-
-The `QueueGroupName` supports runtime placeholders that are resolved when the subscription is created. This is particularly useful for creating unique queue groups per instance to enable broadcasting.
-
-#### Supported Placeholders
-
-- **`{POD_NAME}`** - Resolves to `POD_NAME` environment variable, or falls back to `HOSTNAME`, or machine name
-- **`{HOSTNAME}`** - Resolves to `HOSTNAME` environment variable, or falls back to machine name
-- **`{MACHINE_NAME}`** - Resolves to machine name (via `Dns.GetHostName()`)
-- **`{ENV:VAR_NAME}`** - Resolves to any environment variable (e.g., `{ENV:MY_CUSTOM_VAR}`)
-
-#### Example Usage
-
-```cs
-// Each pod gets a unique queue group based on POD_NAME
-[NatsConsumer("events.broadcast", QueueGroupName = "pod-{POD_NAME}")]
-
-// Use a custom environment variable
-[NatsConsumer("events.broadcast", QueueGroupName = "instance-{ENV:INSTANCE_ID}")]
-
-// Use machine name
-[NatsConsumer("events.broadcast", QueueGroupName = "machine-{MACHINE_NAME}")]
-```
-
-## Load Balancing vs Broadcasting
-
-NATS queue groups determine how messages are distributed across multiple instances of your application. You can choose between two patterns:
-
-### Load Balancing Pattern
-
-**Use case**: Distribute work across multiple instances so each message is processed by only one instance.
-
-**How it works**: All instances use the **same queue group name**. NATS automatically distributes messages across instances in the queue group.
-
-**Example**:
-
-```cs
-[NatsConsumer("orders.process", QueueGroupName = "order-workers")]
-public async Task<NatsAck> ProcessOrder(NatsMsg<Order> msg, CancellationToken ct = default)
-{
-    _logger.LogInformation("Processing order: {OrderId}", msg.Data.OrderId);
-    // Process the order...
-    return new NatsAck(true);
-}
-```
-
-**Behavior**:
-
-- If you have 3 instances running, messages will be distributed across all 3
-- Each message is delivered to exactly one instance
-- If one instance is busy, messages go to other available instances
-- Perfect for scaling work processing
-
-### Broadcasting Pattern
-
-**Use case**: Every instance needs to receive and process every message (e.g., cache invalidation, configuration updates).
-
-**How it works**: Each instance uses a **unique queue group name** (using placeholders). Since each instance has a different queue group, they all receive all messages.
-
-**Example**:
-
-```cs
-[NatsConsumer("cache.invalidate", QueueGroupName = "pod-{POD_NAME}")]
-public async Task<NatsAck> InvalidateCache(NatsMsg<CacheKey> msg, CancellationToken ct = default)
-{
-    _logger.LogInformation("Invalidating cache for key: {Key}", msg.Data.Key);
-    // Invalidate local cache...
-    return new NatsAck(true);
-}
-```
-
-**Behavior**:
-
-- If you have 3 instances (pod-1, pod-2, pod-3), each gets its own queue group
-- All 3 instances receive every message
-- Perfect for scenarios where all instances need the same information
-
-### Comparison Table
-
-| Pattern            | Queue Group Name       | Use Case                        | Example            |
-| ------------------ | ---------------------- | ------------------------------- | ------------------ |
-| **Load Balancing** | Same for all instances | Distribute work                 | `"workers"`        |
-| **Broadcasting**   | Unique per instance    | All instances need all messages | `"pod-{POD_NAME}"` |
-
-### No Queue Group (Empty String)
-
-If you omit `QueueGroupName` or use an empty string:
-
-```cs
-[NatsConsumer("orders.process")]  // QueueGroupName defaults to empty string
-```
-
-**Behavior**:
-
-- Still enables load balancing (all consumers belong to queue group "")
-- Messages are distributed across instances
-- Similar to specifying a fixed queue group name
-
-> 📝 **Note**: For JetStream (durable) subscriptions, queue groups are always load-balanced. Broadcasting is not supported for JetStream consumers.
-
-## Complete Example
-
-Here's a complete example showing both patterns in a controller, with business logic separated into services:
-
-```cs
-// Controller - handles NATS messages
-using CLOOPS.NATS.Attributes;
-using CLOOPS.NATS.Messages;
-using Microsoft.Extensions.Logging;
-using NATS.Client.Core;
-using your.namespace.services;
-
-namespace your.namespace.controllers;
-
-public class OrderController
-{
-    private readonly ILogger<OrderController> _logger;
-    private readonly OrderService _orderService;
-
-    public OrderController(ILogger<OrderController> logger, OrderService orderService)
-    {
-        _logger = logger;
-        _orderService = orderService;
-    }
-
-    // Load balancing: Distribute orders across workers
-    [NatsConsumer("orders.process", QueueGroupName = "order-workers")]
-    public async Task<NatsAck> ProcessOrder(NatsMsg<Order> msg, CancellationToken ct = default)
-    {
-        _logger.LogInformation("Processing order: {OrderId}", msg.Data.OrderId);
-
-        // Call service with pure C# object (no NATS wrapper)
-        var result = await _orderService.ProcessOrderAsync(msg.Data, ct);
-
-        return new NatsAck(true, result);
-    }
-
-    // Broadcasting: All instances need to know about order status changes
-    [NatsConsumer("orders.status.changed", QueueGroupName = "pod-{POD_NAME}")]
-    public async Task<NatsAck> HandleStatusChange(NatsMsg<OrderStatus> msg, CancellationToken ct = default)
-    {
-        _logger.LogInformation("Order status changed: {OrderId} -> {Status}",
-            msg.Data.OrderId, msg.Data.Status);
-
-        // Call service with pure C# object
-        await _orderService.HandleStatusChangeAsync(msg.Data, ct);
-
+        await orders.BillAsync(msg.Data!, ct);
         return new NatsAck(true);
     }
-
-    // Health check (no queue group needed)
-    [NatsConsumer("health.orders")]
-    public Task<NatsAck> GetHealth(NatsMsg<string> msg, CancellationToken ct = default)
-    {
-        return Task.FromResult(new NatsAck(true));
-    }
 }
 ```
+
+## Turning consumers on
+
+Set `ENABLE_NATS_CONSUMERS=True` and `NATS_URL`, plus `NATS_CREDS` if the server needs it. Consumers are **off by default**. See [NATS settings](./config.md#nats).
+
+They start after NATS is connected and [migrations](./migrations.md) are done.
+
+## Writing a handler
+
+- It is an instance method of a class in a namespace ending with `Controllers`. See [Controllers](./controllers.md).
+- It takes exactly two parameters: `NatsMsg<T>` and `CancellationToken`.
+- It returns `Task<NatsAck>`. A plain `NatsAck` is not accepted.
+- Each subject appears once per service. A duplicate stops the process at startup.
+
+> **After adding a consumer, look for its `Subscribed to ...` line.** One with a wrong signature does not start, and is logged at `Error`: `Consumer OrderController.Handle for orders.created does not start: ...`. The app keeps running if it has other, valid consumers. A wrong option, such as `MaxAttempts` without a consumer id, also stops only that consumer, but is not logged.
+
+The token is cancelled when the [drain period at shutdown](./lifecycle.md) ends. Pass it on to everything you call.
+
+`msg` also has `Subject` (the real one, useful with wildcards), `Headers` and `ReplyTo`. Do not reply yourself: return the reply in `NatsAck`.
+
+### Payload types
+
+| `T` | How it is read |
+| --- | --- |
+| A class or record | JSON, see [the serializer](./schema.md#json-format) |
+| `string` | A JSON string, or else the raw text |
+| `byte[]` | The bytes exactly as sent |
+
+Do not use `int`, `long`, `float`, `double` or `bool` as `T`. The SDK sends them as JSON but consumers read them as raw binary, so the message is dropped. Wrap the value in a record.
+
+`msg.Data` is `null` when the payload is JSON `null`. If `T` has a `Validate()` method, the SDK calls it first and an invalid message never reaches the handler. See [Validation](./schema.md#validation).
+
+### NatsAck
+
+```csharp
+new NatsAck(true);                                                                    // done
+new NatsAck(true, reply);                                                             // done, with an answer
+new NatsAck(false);                                                                   // failed, try again
+new NatsAck(false, _opts: new AckOpts { NakDelay = TimeSpan.FromMinutes(5) });        // try again in 5 minutes
+new NatsAck(false, _shouldRetryDelivery: false);                                      // failed for good
+```
+
+The third argument is available as `NatsAck.Opts`. In `AckOpts`, `NakDelay` delays the retry, `TerminateReason` explains a "failed for good", and `DoubleAck` overrides `NATS_CONSUMER_DOUBLE_ACK` for this message.
+
+### What each result does
+
+| What happens | JetStream (durable) | Core NATS |
+| --- | --- | --- |
+| `NatsAck(true)` | Done | Done |
+| Reply in the `NatsAck` | Ignored | Sent if the caller waits for one, also with `false` |
+| `NatsAck(false)` | Delivered again, at once or after `RetryBackoff` | Nothing: core NATS has no retry |
+| `NatsAck(false, _shouldRetryDelivery: false)` | Terminated: never delivered again | Nothing |
+| The handler throws | Delivered again after the consumer's `AckWait`, or after `RetryBackoff` | Logged. The caller waits until its timeout |
+| `Validate()` fails | Terminated | Logged. The caller waits until its timeout |
+| Payload is not readable as `T` | Delivered again after `AckWait`. `MaxAttempts` does **not** stop it, only `MaxDeliver` on the server or `DeadLetter` | Logged. The caller waits until its timeout |
+
+With `DeadLetter` set, a message is [stored there](#dead-letters) before it is terminated.
+
+To give callers an error reply instead of a timeout, return one or add an [exception handler](./consumer-hooks.md#exception-handlers).
+
+## NatsConsumerAttribute options
+
+| Option | Default | Applies to | Meaning |
+| --- | --- | --- | --- |
+| `_subject` (1st argument) | Required | Both | Subject to listen to. `*` matches one token, `>` matches the rest |
+| [`_consumerId`](#_consumerid-optional) (2nd argument) | None | | Name of the durable consumer. Setting it makes the consumer a JetStream one |
+| [`QueueGroupName`](#load-balancing-and-broadcasting) | `<subject>-` | Core | Instances with the same name share the messages. Ignored with a consumer id |
+| [`MaxAttempts`](#retries-and-long-handlers) | `0`, no limit | JetStream | Attempts before giving up |
+| [`RetryBackoff`](#retries-and-long-handlers) | None | JetStream | Wait before each retry, such as `"1s,5s,30s"` |
+| [`HeartbeatFor`](#retries-and-long-handlers) | None | JetStream | How long a slow handler may keep its message |
+| [`DeadLetter`](#dead-letters) | None | JetStream | Subject that stores messages that failed for good |
+
+`IsDurable` is also a property. The SDK sets it from the consumer id; never set it yourself.
+
+### _consumerId (optional)
+
+| | Without a consumer id | With one |
+| --- | --- | --- |
+| Transport | Core NATS | JetStream |
+| Service is down | The message is lost | It waits in the stream |
+| Handler fails | The message is lost | It is retried |
+| Reply to the caller | Yes | No |
+| Delivery | At most once | At least once, so [it can arrive twice](./inbox.md) |
+
+**The SDK never creates streams or consumers.** Create both before the service starts, for example with your [infrastructure code](./additional-setup.md#streams-and-consumers) or the CLI:
+
+```bash
+nats stream add ORDERS --subjects 'orders.created' --defaults
+nats consumer add ORDERS billing --pull --filter orders.created --ack explicit --wait 30s --defaults
+```
+
+It must be a pull consumer with explicit acks. If the stream or the consumer is missing at startup, the SDK logs `Subscription processor for consumer id billing faulted` and **stops the process**. Deleting it while the service runs has the same effect.
+
+Several methods may share a consumer id. The consumer then needs a filter for each of their subjects, all in one stream. A message that matches no method is logged as `Can't match ...` and left for redelivery.
+
+`msg.GetStableId()` returns an id that is the same on every redelivery. It is `null` for a core message without a `Nats-Msg-Id` header.
+
+### Retries and long handlers
+
+For durable consumers only.
+
+```csharp
+[NatsConsumer("orders.created", "orders-worker", MaxAttempts = 5, RetryBackoff = "1s,5s,30s", HeartbeatFor = "10m")]
+```
+
+| Option | What it does |
+| --- | --- |
+| `RetryBackoff` | Waits this long before each retry. The last value repeats |
+| `MaxAttempts` | Gives up on this attempt: logs `Terminating message ...` at `Error`. Without [`DeadLetter`](#dead-letters) the message is gone |
+| `HeartbeatFor` | Keeps a slow handler's message from being delivered again while it runs, for at most this long |
+
+Durations are a number and a unit: `ms`, `s`, `m` or `h`.
+
+- Without `RetryBackoff`, a handler that throws is retried after the consumer's `AckWait`, and `NatsAck(false)` is retried at once.
+- A `NakDelay` set by the handler, and any `NatsAck(false)` from an exception handler, win over `RetryBackoff`.
+- Attempts are deliveries counted by the server. One cut short by a crash counts too.
+- Leave the consumer's `MaxDeliver` at -1, or above `MaxAttempts`. Otherwise the server gives up first, without a log line.
+- **Handlers slower than `AckWait` run twice**, side by side, unless you set `HeartbeatFor`. When its limit passes, the SDK logs a warning and the message is delivered again. The first handler is not cancelled.
+- With `MaxAttempts`, `HeartbeatFor` or `DeadLetter`, the consumer takes one message per free worker instead of reading ahead. Very fast handlers get slower.
+- On a core consumer these options are an error, and [the consumer does not start](#writing-a-handler).
+
+More detail: [Consumer reliability](https://github.com/connectionloops/cloops.nats/blob/main/docs/ConsumerReliability.md) in `cloops.nats`.
+
+### Dead letters
 
 ```cs
-// Service - contains business logic, returns pure C# objects
-using Microsoft.Extensions.Logging;
+[NatsConsumer("orders.created", "billing", MaxAttempts = 5, DeadLetter = "dlq.billing")]
+```
 
-namespace your.namespace.services;
+When a durable consumer gives up on a message, the SDK first stores it on the `DeadLetter` subject, with the error in its headers. You can then fix the cause and replay it. This needs a stream for the dead letters, and two extra subjects for replays: see [Dead Letters](./dead-letters.md).
 
-public class OrderService
+A message can also arrive twice. Guard work that must happen once with the [inbox](./inbox.md). [Reliable Messaging](./reliable-messaging.md) explains how these fit together.
+
+## Load balancing and broadcasting
+
+For core consumers, the queue group decides who gets a message. One instance in each group receives it.
+
+| You want | `QueueGroupName` |
+| --- | --- |
+| One instance of this service handles each message | A fixed name, such as `"billing"` |
+| Every instance handles every message | A name unique to the instance: `"pod-{POD_NAME}"` |
+| To answer requests | Leave it out |
+
+```csharp
+// Each pod clears its own memory.
+[NatsConsumer("catalog.changed", QueueGroupName = "pod-{POD_NAME}")]
+```
+
+> **Two services, one event: always name the group.** Without a name the group is `<subject>-`, which is the same in every service. If `billing` and `shipping` both listen to `orders.created` that way, each event reaches only **one** of them. Use the service name as the group.
+
+Durable consumers ignore queue groups. All instances with the same consumer id share its messages. Give each service its own consumer id. To reach every pod, use a core consumer.
+
+### Queue group name placeholders
+
+| Placeholder | Becomes |
+| --- | --- |
+| `{POD_NAME}` | `POD_NAME`, or else `HOSTNAME`, or else the machine name |
+| `{HOSTNAME}` | `HOSTNAME`, or else the machine name |
+| `{MACHINE_NAME}` | The machine name |
+| `{ENV:NAME}` | The environment variable `NAME`. **Empty if it is not set**, so instances then share one group |
+
+They are filled in once, when the consumer subscribes.
+
+## Concurrency and order
+
+- Each consumer handles up to 128 messages at once in each pod, so **messages can finish out of order**. Change it with `NATS_CONSUMER_MAX_DOP`; `1` gives order within one pod. It applies to every consumer in the service, separately.
+- Up to twice that many wait in memory (`NATS_SUBSCRIPTION_QUEUE_SIZE`). Their `AckWait` is already running.
+- Controllers are singletons, so handlers of the same controller run in parallel on one object. Do not keep per-message state in fields.
+
+## Consumers known only at runtime
+
+When the subjects are not known until the service starts, implement `INatsDynamicConsumerSource` instead of writing attributes. The SDK calls it once at startup. This one attaches to every consumer of a stream whose name starts with `lane-`:
+
+```csharp
+using CLOOPS.NATS;
+using YourApp.Controllers;
+
+namespace YourApp.Lanes;
+
+public class LaneSource(ICloopsNatsClient nats) : INatsDynamicConsumerSource
 {
-    private readonly ILogger<OrderService> _logger;
-
-    public OrderService(ILogger<OrderService> logger)
+    public async ValueTask<IReadOnlyCollection<NatsDynamicConsumer>> GetConsumersAsync(CancellationToken ct = default)
     {
-        _logger = logger;
-    }
-
-    // Returns pure C# object - no NATS wrappers
-    public async Task<OrderResult> ProcessOrderAsync(Order order, CancellationToken ct)
-    {
-        // Business logic here...
-        await Task.Delay(100, ct); // Simulate work
-
-        return new OrderResult
+        var lanes = new List<NatsDynamicConsumer>();
+        await foreach (var consumer in nats.JsContext.ListConsumersAsync("ORDERS", ct))
         {
-            OrderId = order.OrderId,
-            Status = "processed",
-            ProcessedAt = DateTimeOffset.UtcNow
-        };
-    }
-
-    // Pure C# method - no NATS dependencies
-    public async Task HandleStatusChangeAsync(OrderStatus status, CancellationToken ct)
-    {
-        // Update local cache, notify clients, etc.
-        await Task.CompletedTask;
+            if (consumer.Info.Name.StartsWith("lane-") && consumer.Info.Config.FilterSubject is { } subject)
+                lanes.Add(new NatsDynamicConsumer(
+                    subject,
+                    handlerType: typeof(LaneController),
+                    handlerMethod: typeof(LaneController).GetMethod(nameof(LaneController.Handle))!,
+                    consumerId: consumer.Info.Name)
+                { MaxAttempts = 5 });
+        }
+        return lanes;
     }
 }
 ```
 
-## Best Practices
+Register it in `Program.cs`, before `RunAsync()`:
 
-1. **Separate controllers from services**: Keep NATS message handling in controllers, business logic in services
-2. **Use descriptive subject names**: Follow a hierarchical naming pattern (e.g., `service.action.entity`)
-3. **Handle multi tenancy**: e.g. `service.{tenantId}.action.entity.{entityId}` . This will also help in designing good authN and authZ strategies using decentralized auth.
-4. **Choose the right pattern**: Use load balancing for work distribution, broadcasting for cache/state synchronization
-5. **Handle errors gracefully**: Return `new NatsAck(false)` for transient errors that should be retried
-6. **Use dependency injection**: Inject services, loggers, and settings through constructor injection
-7. **Keep services pure**: Services should work with pure C# objects, not NATS wrappers, making them testable and reusable
-8. **Use consumer interceptors for cross-cutting checks**: Put shared AuthZ, tenant validation, and normalization in interceptors instead of duplicating it across many controllers
-9. **Use consumer exception handlers for shared error mapping**: Convert thrown domain exceptions into typed `NatsAck` replies instead of wrapping every controller method in try/catch
-10. **Log appropriately**: Use structured logging to track message processing
-11. **Respect cancellation tokens**: Use the `CancellationToken` parameter for graceful shutdown
+```csharp
+app.builder.Services.AddNatsDynamicConsumerSource<LaneSource>();
+```
 
-## Next Steps
+- `NatsDynamicConsumer` has the same options as the attribute. Leave out `consumerId` for a core consumer (`IsDurable` is then `false`), and pass `queueGroupName` if you need one.
+- `HandlerType` must be registered as that class, and `HandlerMethod` follows the rules above, without the attribute. One method can serve many subjects.
+- A wrong signature throws where you create the object. `PayloadType` is read from it.
+- No consumer in the service starts until every source has answered. A source has 30 seconds (`NATS_DYNAMIC_CONSUMER_DISCOVERY_TIMEOUT_SECONDS`). If it is late, throws or returns `null`, the service stops.
+- Consumers added to NATS later are picked up at the next restart.
 
-- Learn about [Controllers](./controllers.md) and how they're organized
-- Learn about [Services](./services.md) and how they're organized
-- Learn about [Strong Schema](./schema.md) and how they're organized
-- Explore [Utility Functions](./util.md) available in the framework
-- Check out [Data Persistence](./data-persistence.md) for storage backends
-- Review [Making Third Party API Calls](./api.calls.md) for external integrations
-- [Back to documentation index](./README.md)
+## Consumer interceptors
+
+Interceptors run before every handler, for permission checks or to change a message. See [Consumer hooks](./consumer-hooks.md#interceptors).
+
+## Consumer exception handlers
+
+Exception handlers turn an exception thrown by a handler into a reply or a retry decision. See [Consumer hooks](./consumer-hooks.md#exception-handlers).
+
+## Watching consumers
+
+| Where | What |
+| --- | --- |
+| Log | `Subscribed to {Subject} ...` for each consumer that started, with its queue group or durable name |
+| Log | `Can't process message ...`, `Message validation failed ...`, `Error occurred while executing a background task ...` for failures |
+| [Metrics](./metrics.md) | Duration and outcome of each message, messages waiting and running, retries, terminations, dead letters |
+| [Traces](./tracing.md) | A `<subject> process` span for each message, part of the sender's trace |
+| [`/readyz`](./rest.md#readiness) | Only whether NATS is connected. It does not tell you that consumers run |
+
+On core NATS, `NatsAck(false)` still counts as `status="success"`. Only an exception or a failed validation counts as `fail`.
+
+## Troubleshooting
+
+### My handler is never called
+
+Look in the startup log for `Subscribed to <subject>`.
+
+| Log | Cause and fix |
+| --- | --- |
+| `NATS consumers are disabled` | Set `ENABLE_NATS_CONSUMERS=True`, and `NATS_URL` must not be empty |
+| `Cannot connect to NATS, retrying` | Wrong `NATS_URL` or `NATS_CREDS`. Consumers start once it connects |
+| `Consumer ... does not start` | Its signature is wrong. The message says what. See [Writing a handler](#writing-a-handler) |
+| Other consumers subscribed, this one did not, no error | It uses a JetStream option without a consumer id, or with an invalid value |
+| It did subscribe | Another service shares its [queue group](#load-balancing-and-broadcasting); or the subject differs (case matters); or the NATS user may not subscribe to it, which only the **NATS server's** log shows, as `Subscription Violation` |
+| It subscribed to a stream, but gets nothing | Compare the filter subject and the pending count in `nats consumer info <stream> <consumer>` |
+
+### Other problems
+
+| Symptom | Cause and fix |
+| --- | --- |
+| The app stops with `No service for type '...Controller' has been registered` | The class is not in a `*.Controllers` namespace, or it is [registered behind an interface](./controllers.md#controllers-and-interfaces) |
+| The app stops with `No JetStream stream found` or `consumer not found` | [Create the stream and consumer](#_consumerid-optional) first |
+| The app stops with `Duplicate consumer found for subject` | Two methods use the same subject. Keep one |
+| `Can't process message ... Most likely the message is not of type` | The payload is not valid JSON for `T`, or an interceptor threw. The exception in the log tells which |
+| A caller times out although the handler ran | The `NatsAck` has no reply, the handler threw, or the consumer is durable |
+| Messages are handled twice | The handler is slower than `AckWait`: set `HeartbeatFor`. It can always happen after a crash, so guard the work with the [inbox](./inbox.md) |
+
+To make messages survive crashes, read [Reliable Messaging](./reliable-messaging.md).
+
+---
+
+[Back to documentation index](./README.md)

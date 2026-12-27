@@ -1,604 +1,215 @@
-# Making Third-Party API Calls
+# Calling HTTP APIs
 
-This guide explains how to make API calls to other services from your microservices. There are two main approaches depending on the type of service you're calling.
+Use an HTTP service to call an API outside your platform, such as a payment provider. To call another service built with this SDK, use [NATS](./calling-services.md) instead.
 
-## Table of Contents
+There is nothing to turn on. `IHttpClientFactory` is always registered, and every client it creates has a 30-second [timeout](#timeouts).
 
-1. [When to Use What](#when-to-use-what)
-2. [Making HTTP API Calls](#making-http-api-calls)
-   - [Creating an HTTP Service](#creating-an-http-service)
-   - [Basic HTTP Request Example](#basic-http-request-example)
-   - [Handling Responses](#handling-responses)
-   - [Error Handling](#error-handling)
-3. [Making Calls to Cloops Microservices](#making-calls-to-cloops-microservices)
-   - [Understanding Subject Builders](#understanding-subject-builders)
-   - [Request-Reply Pattern (R_Subject)](#request-reply-pattern-r_subject)
-   - [Publishing Events (P_Subject)](#publishing-events-p_subject)
-   - [Stream Publishing (S_Subject)](#stream-publishing-s_subject)
-4. [Best Practices](#best-practices)
+## Create an HTTP service
 
-## When to Use What
-
-### Use HTTP Services When:
-
-- ✅ Calling **external third-party APIs** (GitHub, Azure, Stripe, weather APIs, etc.)
-- ✅ The service uses **REST/HTTP** protocol
-- ✅ The service is **not** built using the cloops.microservices framework
-- ✅ You need standard HTTP features (headers, query parameters, different HTTP methods)
-
-### Use NATS Subject Builders When:
-
-- ✅ Calling **other microservices** built with cloops.microservices
-- ✅ You need **type-safe** communication with compile-time checking
-- ✅ You want **automatic message validation**
-- ✅ You need **request-reply**, **event publishing**, or **stream publishing** patterns
-- ✅ You want to leverage NATS features (distributed messaging, JetStream, etc.)
-
-### Quick Decision Tree
-
-```
-Is the service built with cloops.microservices?
-├─ YES → Use NATS Subject Builders (R_Subject, P_Subject, S_Subject)
-└─ NO → Use HTTP Service
-```
-
-## Making HTTP API Calls
-
-HTTP services are singleton-friendly wrappers around `IHttpClientFactory`. Use them for outbound calls to third-party HTTP APIs. The framework registers HTTP services automatically, and the recommended service implementation creates a fresh logical `HttpClient` for each outbound operation through the factory.
-
-This follows Microsoft's `IHttpClientFactory` guidance: [HTTP requests with IHttpClientFactory - basic usage](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/http-requests?view=aspnetcore-10.0#basic-usage).
-
-> NATS consumers/controllers are singletons. Do not store one injected `HttpClient` in a controller or HTTP service and reuse it forever. Store `IHttpClientFactory` instead, or inherit from `BaseHttpService`, and create a client inside each method call.
-
-### Creating an HTTP Service
-
-To create an HTTP service:
-
-1. **Create a class in a namespace ending with `Services.Http`**
-2. **Inherit from `BaseHttpService` or inject `IHttpClientFactory`**
-3. **Create a client inside each outbound method call**
-4. **Customize the client by overriding `ConfigureClient` or `CreateClient`**
-
-**Example:**
+Write one class per API and inherit from `BaseHttpService`:
 
 ```csharp
-using System.Net.Http;
+using System.Net;
+using System.Net.Http.Json;
 using CLOOPS.microservices;
-using Microsoft.Extensions.Logging;
+using YourApp.Services;
 
-namespace myapp.services.http;
+namespace YourApp.Services.Http;
 
-public class WeatherService : BaseHttpService
+public class PaymentsApi(IHttpClientFactory factory, AppSettings settings) : BaseHttpService(factory)
 {
-    private readonly ILogger<WeatherService> _logger;
-
-    public WeatherService(
-        IHttpClientFactory httpClientFactory,
-        ILogger<WeatherService> logger) : base(httpClientFactory, logger)
-    {
-        _logger = logger;
-    }
-
     protected override void ConfigureClient(HttpClient client)
     {
-        client.BaseAddress = new Uri("https://api.weather.com/");
-        client.DefaultRequestHeaders.Add("X-API-Key", "your-api-key");
-        client.Timeout = TimeSpan.FromSeconds(30);
-    }
-}
-```
-
-### Basic HTTP Request Example
-
-Here's a complete example of making an HTTP GET request:
-
-```csharp
-namespace myapp.services.http;
-
-public class WeatherService : BaseHttpService
-{
-    private readonly ILogger<WeatherService> _logger;
-
-    public WeatherService(
-        IHttpClientFactory httpClientFactory,
-        ILogger<WeatherService> logger) : base(httpClientFactory, logger)
-    {
-        _logger = logger;
+        client.BaseAddress = new Uri("https://api.payments.example/v1/"); // end it with a slash
+        client.DefaultRequestHeaders.Authorization = new("Bearer", settings.PaymentsApiKey);
     }
 
-    protected override void ConfigureClient(HttpClient client)
+    public async Task<Payment?> GetAsync(string id, CancellationToken ct)
     {
-        client.BaseAddress = new Uri("https://api.weather.com/v1/");
-    }
-
-    public async Task<WeatherData?> GetWeatherAsync(string city, CancellationToken ct = default)
-    {
-        try
+        using var client = CreateClient();
+        using var response = await client.GetAsync($"payments/{Uri.EscapeDataString(id)}", ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
         {
-            using var httpClient = CreateClient();
-            using var response = await httpClient.GetAsync($"weather?city={city}", ct);
-
-            if (response.IsSuccessStatusCode)
-            {
-                var json = await response.Content.ReadAsStringAsync(ct);
-                var weatherData = Util.Deserialize<WeatherData>(json);
-                return weatherData;
-            }
-            else
-            {
-                _logger.LogWarning("Weather API returned status {StatusCode}", response.StatusCode);
-                return null;
-            }
-        }
-        catch (HttpRequestException ex)
-        {
-            _logger.LogError(ex, "Failed to get weather for city {City}", city);
             return null;
         }
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<Payment>(ct);
+    }
+
+    public async Task<Payment> CreateAsync(NewPayment payment, CancellationToken ct)
+    {
+        using var client = CreateClient();
+        using var response = await client.PostAsJsonAsync("payments", payment, ct);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<Payment>(ct))!;
     }
 }
 
-public class WeatherData
-{
-    public string City { get; set; } = "";
-    public double Temperature { get; set; }
-    public string Condition { get; set; } = "";
-}
+public record Payment(string Id, string Status, decimal Amount);
+public record NewPayment(string OrderId, decimal Amount);
 ```
 
-### Handling POST Requests
+Then inject `PaymentsApi` where you need it.
 
-For POST requests with JSON payload:
+Call `CreateClient()` in every method, and never keep the client in a field. Your service is a singleton, and a client kept for the life of the app would miss DNS changes. Creating one is cheap: the factory reuses the connections.
+
+### Which classes are registered
+
+The SDK registers a class as a singleton because it **inherits from `BaseHttpService`**, whatever its namespace. We recommend a namespace ending with `Services.Http`. An interface in the same namespace is used as the [service type](./services.md).
+
+A class that takes `IHttpClientFactory` without inheriting is an ordinary service, so it must be in a namespace ending with `Services`. In `Services.Http` it is **not** registered, and the app logs a warning at startup: `YourApp.Services.Http.PaymentsApi is not registered`. A class you register yourself, for example with `AddHttpClient<T>()`, gives no warning.
+
+### `BaseHttpService` members
+
+| Member | What it does |
+| --- | --- |
+| `CreateClient()` | Returns a new `HttpClient` for one operation. Override it for full control |
+| `ConfigureClient(client)` | Override it to set the base address, headers or timeout. Runs on every `CreateClient()` |
+| `ClientName` | Name of the client in `IHttpClientFactory`. The default is the full type name, such as `YourApp.Services.Http.PaymentsApi` |
+| `Logger` | The logger you passed to the base constructor, or `null`. Passing one is optional |
+
+## Handlers, retries and tokens
+
+Everything `IHttpClientFactory` offers works. Give the client a fixed name:
 
 ```csharp
-public async Task<bool> CreateUserAsync(User user, CancellationToken ct = default)
+using CLOOPS.microservices;
+
+namespace YourApp.Services.Http;
+
+public class ShippingApi(IHttpClientFactory factory) : BaseHttpService(factory)
 {
-    try
-    {
-        using var httpClient = CreateClient();
-        var json = Util.Serialize(user);
-        var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+    protected override string ClientName => "shipping";
 
-        using var response = await httpClient.PostAsync("users", content, ct);
-
-        return response.IsSuccessStatusCode;
-    }
-    catch (Exception ex)
+    public async Task<string> TrackAsync(string id, CancellationToken ct)
     {
-        _logger.LogError(ex, "Failed to create user");
-        return false;
+        using var client = CreateClient();
+        return await client.GetStringAsync($"parcels/{Uri.EscapeDataString(id)}", ct);
     }
 }
 ```
 
-### Handling Responses
-
-Always check the response status and handle different scenarios:
+Then configure that name in `Program.cs`, before `RunAsync()`:
 
 ```csharp
-public async Task<ApiResult<T>> GetDataAsync<T>(string endpoint, CancellationToken ct = default)
-{
-    try
-    {
-        using var httpClient = CreateClient();
-        using var response = await httpClient.GetAsync(endpoint, ct);
+using CLOOPS.microservices;
+using Microsoft.Extensions.DependencyInjection;
+using YourApp.Http;
 
-        if (response.IsSuccessStatusCode)
-        {
-            var json = await response.Content.ReadAsStringAsync(ct);
-            var data = Util.Deserialize<T>(json);
-            return new ApiResult<T> { Success = true, Data = data };
-        }
-        else if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-        {
-            return new ApiResult<T> { Success = false, Error = "Resource not found" };
-        }
-        else
-        {
-            var errorContent = await response.Content.ReadAsStringAsync(ct);
-            return new ApiResult<T>
-            {
-                Success = false,
-                Error = $"API returned {response.StatusCode}: {errorContent}"
-            };
-        }
-    }
-    catch (TaskCanceledException) when (ct.IsCancellationRequested)
-    {
-        return new ApiResult<T> { Success = false, Error = "Request was cancelled" };
-    }
-    catch (Exception ex)
-    {
-        _logger.LogError(ex, "HTTP request failed");
-        return new ApiResult<T> { Success = false, Error = ex.Message };
-    }
-}
-
-public class ApiResult<T>
-{
-    public bool Success { get; set; }
-    public T? Data { get; set; }
-    public string? Error { get; set; }
-}
+var app = new App();
+app.builder.Services.AddTransient<ShippingTokenHandler>();
+app.builder.Services
+    .AddHttpClient("shipping", client => client.BaseAddress = new Uri("https://api.shipping.example/"))
+    .AddHttpMessageHandler<ShippingTokenHandler>();
+await app.RunAsync();
 ```
 
-### Error Handling
-
-Always wrap HTTP calls in try-catch blocks to handle:
-
-- Network failures (DNS resolution, connection timeouts)
-- HTTP errors (4xx, 5xx status codes)
-- Cancellation requests
+The handler sees every request, so it is the place for a token that expires:
 
 ```csharp
-public async Task<string?> FetchDataAsync(string url, CancellationToken ct = default)
+using System.Net.Http.Headers;
+
+namespace YourApp.Http;
+
+public class ShippingTokenHandler(ShippingTokens tokens) : DelegatingHandler
 {
-    try
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        using var httpClient = CreateClient();
-        using var response = await httpClient.GetAsync(url, ct);
-        response.EnsureSuccessStatusCode(); // Throws if status code is not success
-        return await response.Content.ReadAsStringAsync(ct);
-    }
-    catch (HttpRequestException ex)
-    {
-        // Handle HTTP-specific errors
-        _logger.LogError(ex, "HTTP error when calling {Url}", url);
-        return null;
-    }
-    catch (TaskCanceledException) when (ct.IsCancellationRequested)
-    {
-        // Handle cancellation
-        _logger.LogInformation("Request to {Url} was cancelled", url);
-        return null;
-    }
-    catch (Exception ex)
-    {
-        // Handle other errors (network failures, etc.)
-        _logger.LogError(ex, "Unexpected error when calling {Url}", url);
-        return null;
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetAsync(ct));
+        return await base.SendAsync(request, ct);
     }
 }
 ```
 
-## Making Calls to Cloops Microservices
+Handlers must be **transient**.
 
-When calling other microservices built with cloops.microservices, use **Subject Builders** and **strongly typed messages**. This provides compile-time type safety and automatic validation.
+**Retries.** The SDK does not retry HTTP calls. Add the package `Microsoft.Extensions.Http.Resilience` and call `.AddStandardResilienceHandler()` on the client. It repeats every method, including `POST`, unless you call `options.Retry.DisableForUnsafeHttpMethods()`. It also changes how the [timeout](#timeouts) works.
 
-### Understanding Subject Builders
+**Order.** The SDK default is applied first, then your `AddHttpClient(...)` settings, then `ConfigureClient`. The last one wins.
 
-Subject builders provide type-safe access to NATS subjects. They ensure:
+## Timeouts
 
-- ✅ **Type safety**: You can only publish the correct message type to each subject
-- ✅ **Compile-time checking**: Errors are caught before runtime
-- ✅ **IntelliSense support**: Autocomplete for subjects and messages
-- ✅ **Automatic validation**: Messages are validated before sending
-
-### Request-Reply Pattern (R_Subject)
-
-Use `R_Subject` when you need to send a request and wait for a response (like a synchronous API call).
-
-**Example: Getting jobs from CLJPS service**
+Every client from `IHttpClientFactory`, including those from `BaseHttpService`, gives up after **30 seconds**. Change the default for the whole service with [`HTTP_TIMEOUT_SECONDS`](./config.md#outgoing-http-calls). A client with its own timeout keeps it, wherever you register it:
 
 ```csharp
-using CLOOPS.NATS;
-using CLOOPS.NATS.Messages.CLJPS;
-using CLOOPS.NATS.Extensions;
-
-namespace myapp.services;
-
-public class JobQueryService
+// In the HTTP service
+public class AiApi(IHttpClientFactory factory) : BaseHttpService(factory)
 {
-    private readonly ICloopsNatsClient _client;
-    private readonly ILogger<JobQueryService> _logger;
-
-    public JobQueryService(ICloopsNatsClient client, ILogger<JobQueryService> logger)
-    {
-        _client = client;
-        _logger = logger;
-    }
-
-    public async Task<List<Job>?> GetJobsAsync(JobStatus status, CancellationToken ct = default)
-    {
-        try
-        {
-            // 1. Create a request message
-            var request = new GetJobsRequest
-            {
-                jobStatus = status,
-                limit = 50,
-                offset = 0
-            };
-
-            // 2. Get the subject using subject builder
-            // Assuming there's a subject builder method: R_GetJobs()
-            var subject = _client.Subjects().CLJPS().R_GetJobs();
-
-            // 3. Send request and wait for response
-            var response = await subject.Request(request, ct);
-
-            // 4. Handle the response
-            if (response?.Data != null)
-            {
-                return response.Data;
-            }
-
-            return null;
-        }
-        catch (ValidationException ex)
-        {
-            // Message validation failed before sending
-            _logger.LogError(ex, "Request validation failed");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to get jobs");
-            return null;
-        }
-    }
+    protected override void ConfigureClient(HttpClient client) => client.Timeout = TimeSpan.FromMinutes(3);
 }
 ```
-
-**Key Points:**
-
-- `R_Subject<RequestType, ResponseType>` is strongly typed
-- The `Request()` method validates the message before sending
-- You get a typed response back
-- If validation fails, a `ValidationException` is thrown before the request is sent
-
-### Publishing Events (P_Subject)
-
-Use `P_Subject` for fire-and-forget event publishing (Core NATS).
-
-**Example: Publishing a person save event**
 
 ```csharp
-using CLOOPS.NATS;
-using CLOOPS.NATS.Extensions;
-
-namespace myapp.services;
-
-public class PersonService
-{
-    private readonly ICloopsNatsClient _client;
-
-    public PersonService(ICloopsNatsClient client)
-    {
-        _client = client;
-    }
-
-    public async Task PublishPersonSavedAsync(Person person, CancellationToken ct = default)
-    {
-        try
-        {
-            // 1. Create the message
-            var personMessage = new Person
-            {
-                Id = person.Id,
-                Name = person.Name,
-                Age = person.Age,
-                Addr = person.Addr
-            };
-
-            // 2. Get the subject using subject builder
-            var subject = _client.Subjects().Example().P_SavePerson(person.Id);
-
-            // 3. Publish (fire-and-forget)
-            await subject.Publish(personMessage, ct);
-
-            // Message is validated automatically before publishing
-        }
-        catch (ValidationException ex)
-        {
-            // Validation failed - message was not published
-            throw new InvalidOperationException("Person data is invalid", ex);
-        }
-    }
-}
+// Or in Program.cs, for a named client
+app.builder.Services.AddHttpClient("ai", client => client.Timeout = TimeSpan.FromMinutes(3));
 ```
 
-**Key Points:**
+**What it covers:** the whole call, from connecting to the last byte of the body. Redirects count, and so do all attempts and waits of a retry handler: they share one timeout. The exception is `AddStandardResilienceHandler`: it switches `HttpClient.Timeout` off, so set its `TotalRequestTimeout` instead, and catch `TimeoutRejectedException`.
 
-- `P_Subject<T>` is for Core NATS publishing
-- `Publish()` validates the message before sending
-- This is fire-and-forget (no response expected)
+**What it doesn't cover:** a body you stream yourself, with `HttpCompletionOption.ResponseHeadersRead` or `GetStreamAsync`. The timeout ends when the headers arrive, and a stalled stream then waits forever. Pass the reads a token from a `CancellationTokenSource` with `CancelAfter`.
 
-### Stream Publishing (S_Subject)
+### Choosing a value
 
-Use `S_Subject` for JetStream publishing (durable, persistent events).
+In a durable consumer, the whole handler must finish within the consumer's `AckWait`. Otherwise NATS delivers the message again while the first call is still running. Add up all calls the handler makes one after another, and leave room for the rest of its work.
 
-**Example: Publishing a job update event to JetStream**
+A consumer also reads messages ahead, and `AckWait` already counts while they wait for a free worker. So when a provider hangs, a short timeout alone doesn't prevent duplicates. **Set [`HeartbeatFor`](./consumer.md#retries-and-long-handlers) on every durable consumer that makes slow HTTP calls:** it then takes one message per free worker.
+
+- **`AckWait` of 30 seconds, the NATS default:** the 30-second timeout is too long. Set `HTTP_TIMEOUT_SECONDS=20` or lower, or raise `AckWait`.
+- **Slow calls, such as AI providers:** give that client its own timeout, and set `HeartbeatFor` above it, for example a timeout of 3 minutes with `HeartbeatFor = "4m"`. `HeartbeatFor` only delays redelivery. It doesn't stop a hung call, so you need both.
+
+## Errors
+
+| What happened | What you get |
+| --- | --- |
+| The API answered 4xx or 5xx | A normal response. `EnsureSuccessStatusCode()`, `GetStringAsync` and `GetFromJsonAsync` turn it into an `HttpRequestException` with a `StatusCode` |
+| No connection, DNS failure, TLS failure | `HttpRequestException` with `StatusCode` `null` |
+| Timeout | `TaskCanceledException` with a `TimeoutException` inside |
+| Your token was cancelled | `TaskCanceledException` without a `TimeoutException` inside |
+| The body is not the JSON you expect | `JsonException` |
+
+A timeout is not an `HttpRequestException`, and a [consumer exception handler](./consumer-hooks.md) that matches `TimeoutException` doesn't see it either. Catch it like this:
 
 ```csharp
-using CLOOPS.NATS;
-using CLOOPS.NATS.Extensions;
-
-namespace myapp.services;
-
-public class JobService
+try
 {
-    private readonly ICloopsNatsClient _client;
-
-    public JobService(ICloopsNatsClient client)
-    {
-        _client = client;
-    }
-
-    public async Task ScheduleJobAsync(Job job, CancellationToken ct = default)
-    {
-        try
-        {
-            // 1. Create the job message
-            var jobMessage = new Job
-            {
-                Id = job.Id,
-                JobUrl = job.JobUrl,
-                JobHttpMethod = job.JobHttpMethod,
-                ExpectedExecutionAt = job.ExpectedExecutionAt
-            };
-
-            // 2. Get the subject using subject builder
-            var subject = _client.Subjects().CLJPS().S_ScheduleJob(job.Id);
-
-            // 3. Publish to JetStream (durable)
-            // Parameters: message, waitForAck, messageId
-            await subject.StreamPublish(jobMessage, waitForAck: true, messageId: job.Id, ct: ct);
-
-            // Message is validated and persisted in JetStream
-        }
-        catch (ValidationException ex)
-        {
-            // Validation failed - message was not published
-            throw new InvalidOperationException("Job data is invalid", ex);
-        }
-    }
+    await payments.CreateAsync(payment, ct);
+}
+catch (TaskCanceledException ex) when (ex.InnerException is TimeoutException)
+{
+    logger.LogWarning("The provider did not answer in time");
+    throw; // in a durable consumer, NATS delivers the message again
 }
 ```
 
-**Key Points:**
+Let errors you cannot handle go up. Returning `null` for every failure hides an outage, and a durable consumer then acknowledges a message it did not handle.
 
-- `S_Subject<T>` is for JetStream publishing
-- `StreamPublish()` creates durable, persistent events
-- Use `waitForAck: true` to ensure the message is persisted
-- Messages are validated before publishing
+A call that timed out may still have worked. Before you repeat a write, send the provider an idempotency key if it accepts one.
 
-### Complete Example: Service Using Both Patterns
+## Metrics, traces and logs
 
-Here's a service that uses both HTTP calls and NATS subject builders:
+With [`OTELENDPOINT`](./config.md#app) set, you get without extra code:
 
-```csharp
-using CLOOPS.NATS;
-using CLOOPS.NATS.Extensions;
-using CLOOPS.NATS.Messages.CLJPS;
+- **Metrics:** .NET's own `http.client.request.duration`, by host, method and status code, plus open connections and active requests.
+- **Traces:** one client span per attempt, inside the span of the message or request that caused it.
 
-namespace myapp.services;
+Every call carries a `traceparent` header while a trace is active, also without a collector. Third parties can see it. See [Tracing](./tracing.md).
 
-public class OrderProcessingService
-{
-    private readonly ICloopsNatsClient _client;
-    private readonly PaymentService _paymentService; // HTTP service
-    private readonly ILogger<OrderProcessingService> _logger;
+The SDK writes no log line per call: .NET logs them at `Information`, and the SDK shows only `Warning` and above for `System.Net.Http`. Log failures yourself.
 
-    public OrderProcessingService(
-        ICloopsNatsClient client,
-        PaymentService paymentService,
-        ILogger<OrderProcessingService> logger)
-    {
-        _client = client;
-        _paymentService = paymentService;
-        _logger = logger;
-    }
+## Testing
 
-    public async Task<bool> ProcessOrderAsync(Order order, CancellationToken ct = default)
-    {
-        try
-        {
-            // 1. Call external payment API (HTTP)
-            var paymentResult = await _paymentService.ProcessPaymentAsync(
-                order.PaymentDetails, ct);
+Give the service a factory whose client uses your own handler. See [Unit testing](./unit-testing.md#http-services).
 
-            if (!paymentResult.Success)
-            {
-                _logger.LogWarning("Payment failed for order {OrderId}", order.Id);
-                return false;
-            }
+## Troubleshooting
 
-            // 2. Publish order created event to other microservices (NATS)
-            var orderEvent = new OrderCreatedEvent
-            {
-                OrderId = order.Id,
-                CustomerId = order.CustomerId,
-                Amount = order.Amount,
-                Timestamp = DateTimeOffset.UtcNow
-            };
-
-            var subject = _client.Subjects().Orders().S_OrderCreated(order.Id);
-            await subject.StreamPublish(orderEvent, waitForAck: true, messageId: order.Id, ct: ct);
-
-            // 3. Request inventory update from inventory service (NATS)
-            var inventoryRequest = new UpdateInventoryRequest
-            {
-                OrderId = order.Id,
-                Items = order.Items
-            };
-
-            var inventorySubject = _client.Subjects().Inventory().R_UpdateInventory();
-            var inventoryResponse = await inventorySubject.Request(inventoryRequest, ct);
-
-            if (inventoryResponse?.Data?.Success == true)
-            {
-                _logger.LogInformation("Order {OrderId} processed successfully", order.Id);
-                return true;
-            }
-
-            return false;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to process order {OrderId}", order.Id);
-            return false;
-        }
-    }
-}
-```
-
-## Best Practices
-
-### HTTP Services
-
-1. **One HTTP service per external API service**: Create separate services for different third-party API applications (e.g., `GitHubService`, `AzureService`, `StripeService`)
-
-2. **Create clients per outbound call**: NATS consumers are singleton, so create a client from `IHttpClientFactory` or `BaseHttpService.CreateClient()` inside each method call
-
-3. **Customize clients in one place**: Override `ConfigureClient` for base URLs, headers, and timeouts, or override `CreateClient` for advanced behavior
-
-4. **Always handle errors**: Wrap HTTP calls in try-catch blocks to handle network failures
-
-5. **Use cancellation tokens**: Always pass `CancellationToken` to async HTTP methods
-
-6. **Don't create HttpClient manually with `new`**: Always use `IHttpClientFactory` directly or through `BaseHttpService`
-
-### NATS Subject Builders
-
-1. **Always use subject builders**: Never construct subjects manually; use builders for type safety
-
-2. **Trust the validation**: Messages are validated automatically, so handlers can assume valid data
-
-3. **Handle ValidationException**: Catch validation exceptions when publishing/requesting
-
-4. **Choose the right subject type**:
-
-   - `R_Subject`: When you need a response (request-reply)
-   - `P_Subject`: For fire-and-forget events (Core NATS)
-   - `S_Subject`: For durable, persistent events (JetStream)
-
-5. **Use meaningful message IDs**: When using `StreamPublish`, provide meaningful message IDs for deduplication
-
-6. **Wait for acknowledgments**: Use `waitForAck: true` for critical events that must be persisted
-
-### General
-
-1. **Log important operations**: Log successes and failures for debugging
-
-2. **Use structured logging**: Include relevant context (IDs, status codes, etc.) in log messages
-
-3. **Handle cancellation**: Always respect `CancellationToken` and handle `OperationCanceledException`
-
-4. **Validate inputs**: Even though NATS messages are validated automatically, validate inputs for HTTP calls
-
-## Summary
-
-- **HTTP Services**: Use for external third-party APIs (GitHub, Azure, payment gateways, etc.)
-- **NATS Subject Builders**: Use for calling other cloops.microservices with type safety and validation
-- **Subject Types**:
-  - `R_Subject`: Request-reply (synchronous calls)
-  - `P_Subject`: Fire-and-forget events (Core NATS)
-  - `S_Subject`: Durable events (JetStream)
-- **Always handle errors**: Both HTTP and NATS calls can fail
-- **Use cancellation tokens**: Respect cancellation requests in async operations
-
-By following these patterns, you'll build reliable, type-safe communication between your microservices and external APIs.
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Unable to resolve service for type '...Api'` | The class doesn't inherit `BaseHttpService`, is `abstract` or is nested. Or you inject the class while it is registered behind its interface | Inherit from it, or inject the interface |
+| Requests go to the wrong path | `BaseAddress` has no slash at the end, or the relative path starts with one | `https://host/v1/` with `payments/1` |
+| `The 'InnerHandler' property must be null` | The same handler instance is used twice | Register it with `AddTransient` in `Program.cs` |
+| Long calls fail after 30 seconds | The default timeout | [Set your own](#timeouts) |
+| An enum or a 64-bit number doesn't fit | The API sends them as strings | Pass `BaseUtil.JsonSerializerOptions` to `ReadFromJsonAsync`. See [Utilities](./util.md#json) |
 
 ---
 

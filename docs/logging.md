@@ -1,195 +1,184 @@
 # Logging
 
-The `cloops.microservices` SDK uses [Serilog](https://serilog.net/) for structured logging, integrated with Microsoft.Extensions.Logging. This provides a powerful, flexible logging system that works seamlessly with log collectors in production environments.
-
-## Table of Contents
-
-1. [Getting a Logger Through Dependency Injection](#getting-a-logger-through-dependency-injection)
-2. [Using the Logger](#using-the-logger)
-3. [Customizing Log Levels](#customizing-log-levels)
-4. [Production Logging Setup](#production-logging-setup)
-
-## Getting a Logger Through Dependency Injection
-
-The SDK automatically configures Serilog and integrates it with Microsoft.Extensions.Logging. To use logging in your services, inject `ILogger<T>` through constructor dependency injection:
+Inject `ILogger<T>` and log. The SDK writes JSON in production and readable text during development, and adds a trace ID so that you can follow one request through several services. It uses [Serilog](https://serilog.net/) underneath, and is always on.
 
 ```csharp
 using Microsoft.Extensions.Logging;
 
 namespace YourApp.Services;
 
-public class MyService
+public sealed class OrderService(ILogger<OrderService> logger)
 {
-    private readonly ILogger<MyService> _logger;
-
-    public MyService(ILogger<MyService> logger)
+    public async Task ProcessAsync(Order order, CancellationToken ct)
     {
-        _logger = logger;
-    }
-}
-```
-
-**Important:** Always use the generic `ILogger<T>` where `T` is your service class. This provides better log filtering and categorization.
-
-## Using the Logger
-
-The `ILogger<T>` interface provides several methods for logging at different levels:
-
-### Log Levels
-
-- **`LogTrace`** - Very detailed logs, typically only useful during development
-- **`LogDebug`** - Detailed information for debugging
-- **`LogInformation`** - General informational messages about application flow
-- **`LogWarning`** - Warning messages for unexpected but recoverable situations
-- **`LogError`** - Error messages for failures that don't stop the application
-- **`LogCritical`** - Critical failures that may cause the application to abort
-
-### Examples
-
-```csharp
-public class OrderService
-{
-    private readonly ILogger<OrderService> _logger;
-
-    public OrderService(ILogger<OrderService> logger)
-    {
-        _logger = logger;
-    }
-
-    public async Task ProcessOrder(Order order)
-    {
-        _logger.LogInformation("Processing order {OrderId} for customer {CustomerId}",
-            order.Id, order.CustomerId);
-
         try
         {
-            // Process order logic
-            _logger.LogDebug("Order {OrderId} validated successfully", order.Id);
+            await ShipAsync(order, ct);
+            logger.LogInformation("Shipped order {OrderId} to {CustomerId}", order.Id, order.CustomerId);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to process order {OrderId}", order.Id);
+            logger.LogError(ex, "Failed to ship order {OrderId}", order.Id);
             throw;
         }
     }
+
+    private static Task ShipAsync(Order order, CancellationToken ct) => Task.CompletedTask; // your work
 }
 ```
 
-### Structured Logging
+## Write logs you can search
 
-Serilog supports structured logging using placeholders. Instead of string interpolation, use placeholders:
+**Use placeholders, not string interpolation.** Each placeholder becomes a field that you can filter on:
 
 ```csharp
-// ✅ Good - Structured logging
-_logger.LogInformation("User {UserId} logged in from {IPAddress}", userId, ipAddress);
-
-// ❌ Avoid - String interpolation loses structure
-_logger.LogInformation($"User {userId} logged in from {ipAddress}");
+logger.LogInformation("Order {OrderId} was paid", order.Id);  // field OrderId
+logger.LogInformation($"Order {order.Id} was paid");          // only text
 ```
 
-Structured logging allows log aggregators to parse and query logs by specific fields, making debugging and monitoring much more powerful.
+**Pass the exception as the first argument**, not as a placeholder. Otherwise the stack trace is lost.
 
-## Customizing Log Levels
+**Use a scope** to add a field to every line inside it, including lines from other classes:
 
-Log levels can be customized through environment variables via `AppSettings`.
-
-### Default Configuration
-
-By default, the SDK configures:
-
-- **Minimum Level:** `Information`
-- **Framework Overrides:** `System.Net.Http`, `Microsoft`, and `System` namespaces are set to `Warning` to reduce noise
-
-### Enabling Debug Logging
-
-To enable debug-level logging, set the `DEBUG` environment variable to `true`:
-
-```bash
-export DEBUG=true
+```csharp
+using (logger.BeginScope(new Dictionary<string, object> { ["OrderId"] = order.Id }))
+{
+    logger.LogInformation("Checking stock");
+    logger.LogInformation("Reserving stock");
+}
 ```
 
-This will:
+Scope fields appear in JSON, not in the readable output.
 
-- Set the minimum log level to `Debug`
-- Allow `LogDebug` and `LogTrace` messages to be emitted
+**Keep secrets and personal data out.** `{@Order}`, with an `@`, writes every property of the object, so use it only on types you know, and never on settings. The SDK does not mask anything in your own messages. It does hide the credentials in `NATS_URL` when it prints it at startup.
 
-### Environment-Based Configuration
+## Log levels
 
-The logging configuration is automatically adjusted based on the environment:
+| Level | Written by default | With `DEBUG=true` |
+| --- | --- | --- |
+| `LogTrace` | No | No |
+| `LogDebug` | No | Yes |
+| `LogInformation`, `LogWarning`, `LogError`, `LogCritical` | Yes | Yes |
 
-- **Production:** Logs are output in compact JSON format (structured logging) for easy parsing by log collectors
-- **Non-Production:** Logs are output in a human-readable, colorized format for easier development
+Categories that start with `Microsoft` or `System` are only written from `Warning` up, also with `DEBUG=true`. The category is the full name of the `T` in `ILogger<T>`.
 
-The environment is determined by the `DOTNET_ENVIRONMENT` environment variable and defaults to `Production`. Set it to `Development`, or any non-`Production` value, to render logs in a human-friendly console format.
+`DEBUG=true` also shows more of the SDK itself, such as cache refreshes and the next run of background jobs. It is read at startup, so a change needs a restart.
 
-## Production Logging Setup
+### Quiet one namespace
 
-In production environments (especially Kubernetes), logs are typically collected by log aggregation systems. The SDK is configured to work seamlessly with these systems.
+Set an environment variable named `Logging__Serilog__LogLevel__` plus the start of the category:
 
-### How It Works
+```yaml
+env:
+  - name: Logging__Serilog__LogLevel__YourApp.Services.Import
+    value: Warning
+```
 
-1. **Structured JSON Output:** In production, the SDK outputs logs in compact JSON format using Serilog's `CompactJsonFormatter`. This format is easily parseable by log collectors.
+Or in `Program.cs`:
 
-2. **Log Collection:** Log collectors (like Alloy, Fluentd, or Promtail) read logs from stdout/stderr of your containers.
+```csharp
+using CLOOPS.microservices;
+using Microsoft.Extensions.Logging;
+using Serilog.Extensions.Logging;
 
-3. **Log Aggregation:** Collected logs are forwarded to centralized log aggregation platforms for storage, search, and analysis.
+var app = new App();
+app.builder.Logging.AddFilter<SerilogLoggerProvider>("YourApp.Services.Import", LogLevel.Warning);
+await app.RunAsync();
+```
 
-### Log Collectors for Kubernetes
+The usual .NET ways, `Logging__LogLevel__...` and `AddFilter` without `<SerilogLoggerProvider>`, **have no effect** here. A shell cannot `export` a name with a dot; use `env NAME=value dotnet run`.
 
-The SDK's structured JSON logging works with any log collector that can parse JSON. Here are some popular options:
+This can only reduce output. It cannot show `Debug` for one namespace, or `Information` from `Microsoft`.
 
-#### Alloy (Grafana Alloy) [Recommended]
+### Show more of one namespace
 
-- **Documentation:** https://grafana.com/docs/alloy/latest/
-- Lightweight, vendor-neutral log collector
-- Part of the Grafana observability stack
-- Supports OTLP and various log backends
+For that, replace the SDK's logger:
 
-#### Fluentd
+```csharp
+using CLOOPS.microservices;
+using Microsoft.Extensions.Logging;
+using Serilog;
+using Serilog.Events;
+using Serilog.Formatting.Compact;
 
-- **Documentation:** https://docs.fluentd.org/
-- Popular open-source log collector
-- Large ecosystem of plugins
-- Works with many log backends (Elasticsearch, Splunk, etc.)
+var app = new App();
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Information()
+    .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+    .MinimumLevel.Override("System", LogEventLevel.Warning)
+    .MinimumLevel.Override("YourApp.Services.Import", LogEventLevel.Debug)
+    .Enrich.FromLogContext()
+    .Enrich.WithProperty("Application", app.appSettings.AssemblyName)
+    .WriteTo.Console(new CompactJsonFormatter())
+    .CreateLogger();
+app.builder.Logging.ClearProviders();
+app.builder.Logging.AddSerilog(dispose: true);
+await app.RunAsync();
+```
 
-#### Vector
+Everything is then up to you: `DEBUG` and the readable output no longer apply. Lines written inside `new App()` still use the SDK's logger. You can add other Serilog sinks the same way.
 
-- **Documentation:** https://vector.dev/docs/
-- High-performance observability data pipeline
-- Supports many sources and sinks
-- Good performance characteristics
+## Output
 
-### Log Aggregation Platforms
+`DOTNET_ENVIRONMENT` chooses the format. It is `Production` when not set, which gives JSON. Any other value, such as `Development`, gives readable text:
 
-Once logs are collected, they're typically sent to aggregation platforms:
+```text
+[16:55:52 INF 83128869] Shipped order 42 to c-7
+```
 
-- **Grafana Loki:** https://grafana.com/docs/loki/latest/ - Log aggregation system inspired by Prometheus
-- **Elasticsearch + Kibana:** https://www.elastic.co/elasticsearch/ - Popular ELK stack
-- **Splunk:** https://www.splunk.com/ - Enterprise log management
-- **Datadog:** https://www.datadoghq.com/ - Cloud monitoring and logging
-- **New Relic:** https://newrelic.com/ - Application performance monitoring with logging
+The parts are time, level, first 8 characters of the trace ID, and message.
 
-### Example Kubernetes Setup
+In production each line is one JSON object on stdout:
 
-In a typical Kubernetes setup with Alloy:
+```json
+{"@t":"2026-12-25T00:55:45.13Z","@mt":"Shipped order {OrderId} to {CustomerId}","@tr":"618e42cdeacd4c1a5cd5c63a02126a92","@sp":"0bf7239e2c9e684e","OrderId":"42","CustomerId":"c-7","SourceContext":"YourApp.Services.OrderService","ThreadId":23,"ThreadName":".NET TP Worker","Application":"orders"}
+```
 
-1. **Application logs** are written to stdout/stderr in JSON format
-2. **Alloy DaemonSet** collects logs from all pods
-3. **Alloy forwards** logs to your chosen backend (Loki, Elasticsearch, etc.)
-4. **Dashboards** in Grafana/Kibana visualize and query the logs
+| Field | Meaning |
+| --- | --- |
+| `@t` | Time, UTC |
+| `@mt` | Message template, with the placeholders not filled in |
+| `@l` | Level. **Missing for `Information`** |
+| `@x` | Exception with stack trace |
+| `@tr`, `@sp` | Trace ID and span ID |
+| `SourceContext` | Category, usually the class that logged |
+| `Application` | Assembly name |
+| `ThreadId`, `ThreadName` | Thread |
+| Others | Your placeholders and scopes. Inside requests and NATS handlers, .NET also adds `TraceId`, `SpanId` and `ParentId` |
 
-The SDK requires no additional configuration - it automatically outputs structured JSON in production environments, making it compatible with any log collector.
+Any collector that reads container output and parses JSON works, for example [Grafana Alloy](https://grafana.com/docs/alloy/latest/) with Loki. The SDK does not send logs over OTLP, so `OTELENDPOINT` has no effect on them.
 
-### Log Enrichment
+The startup banner and `Boostrapping app...` are plain text, not JSON. Remove the banner with `new App((_, _) => "")`.
 
-The SDK automatically enriches all logs with:
+## Following One Request Across Services
 
-- **Application name** (from `AssemblyName`)
-- **Thread ID** and **Thread Name**
-- **Log context** (from `LogContext`)
-- **Timestamp** and **Log Level**
+Search your logs for a **trace ID**. Every line written while handling a request carries it, and it travels to other services in HTTP and NATS headers. There is nothing to configure, and it works without a telemetry collector.
 
-These enrichments help with filtering and correlation in log aggregation systems.
+```text
+[16:55:52 INF 83128869] service A handling REST
+[16:55:52 INF 83128869] service B handling NATS
+```
+
+| Code running in | Trace ID |
+| --- | --- |
+| REST handler | Automatic. Continues the caller's `traceparent` header if there is one |
+| NATS consumer | Automatic |
+| [Background queue](./background-work-queues.md) job | Automatic, from the code that enqueued it |
+| Background service or cron job | Start a [span](./tracing.md#your-own-spans) for each run |
+
+If you also export [traces](./tracing.md), the same ID opens the trace.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `LogDebug` lines are missing | Set `DEBUG=true` and restart |
+| `LogTrace` lines are missing | They are never written. Use `LogDebug` |
+| No lines from ASP.NET Core or `HttpClient` | They are limited to `Warning`. [Replace the logger](#show-more-of-one-namespace) |
+| Local output is JSON | Set `DOTNET_ENVIRONMENT=Development` |
+| `LogLevel` in `appsettings.json` is ignored | Put it under `Logging:Serilog:LogLevel`, see [above](#quiet-one-namespace) |
+| A filter on level `Information` finds nothing | JSON lines without `@l` are `Information` |
+| Your collector reports invalid JSON | The banner and `Boostrapping app...` are plain text |
 
 ---
 

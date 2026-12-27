@@ -1,141 +1,129 @@
-# 🧩 Installation
+# Getting Started
 
-## Pre-requisite: Run NATS server
+Create a service, run it, and call it. You need:
 
-1. Install docker from [here](https://www.docker.com/get-started/) if you don't already have it.
-2. Install .NET SDK 9.0 from [here](https://dotnet.microsoft.com/en-us/download/dotnet) Make sure to download the correct version as per your OS and architecture. Make sure to download dotnet 9 not 10.
+- [.NET SDK](https://dotnet.microsoft.com/en-us/download/dotnet) 10 or 11. The package supports `net10.0` and `net11.0`.
+- A NATS server. The easiest way is [Docker](https://www.docker.com/get-started/).
+- The NATS CLI, for testing by hand. See [below](#installing-nats-cli).
 
-### Starting NATS server for local dev
+## 1. Run NATS
 
 ```bash
-docker pull nats:latest
-docker run -p 4222:4222 -ti nats:latest --jetstream
+docker run -p 4222:4222 nats:latest --jetstream
 ```
 
-### Installing NATS CLI
+## 2. Create a project
 
-The NATS CLI is useful for local debugging and managing your NATS server. While the CLI automatically connects to `nats://127.0.0.1:4222` by default, setting up a context is recommended for clarity.
+**From the GitHub template.** Best outside Connection Loops: start from [cloops.microservices.template](https://github.com/connectionloops/cloops.microservices.template).
 
-#### macOS
+**From the NuGet template.** Best inside Connection Loops. The project it creates uses private packages.
 
 ```bash
-brew tap nats-io/nats-tools
+# install the template, once
+dotnet new install cloops.microservice.template
+
+# create a project
+dotnet new cloops.microservice -n <name_of_service>
+```
+
+To get the newest template, run `dotnet new uninstall cloops.microservice.template` and install it again.
+
+**In an existing project.** Add the package to a console app:
+
+```bash
+dotnet add package cloops.microservices
+```
+
+or in the `.csproj`:
+
+```xml
+<PackageReference Include="cloops.microservices" Version="2.*" />
+```
+
+`2.*` stays on version 2. `*` always takes the newest version, including new major versions, so read the [change log](./change-log.md) when the major number changes.
+
+Then make this your `Program.cs`:
+
+```cs
+using CLOOPS.microservices;
+
+var app = new App();
+await app.RunAsync();
+```
+
+That is the whole setup. The SDK finds your classes [by their namespace](./di.md).
+
+## 3. Run it
+
+```bash
+export DOTNET_ENVIRONMENT=Development # readable logs
+export ENABLE_NATS_CONSUMERS=True     # receive messages
+dotnet run
+```
+
+In a second terminal:
+
+```bash
+curl localhost:8080/readyz
+# {"ready":true}
+```
+
+Now [write your first consumer](./first-consumer.md).
+
+## Settings to know first
+
+Every setting is an [environment variable](./config.md#environment-variables). These two surprise people:
+
+| You want to | Set |
+| --- | --- |
+| Receive NATS messages in your `[NatsConsumer]` methods | `ENABLE_NATS_CONSUMERS=True`. They are off by default |
+| Run a service that does not use NATS | `NATS_URL=""`. Otherwise the SDK keeps looking for NATS on localhost and `/readyz` stays `503` |
+
+To use [distributed locks](./distributed-locks.md), or a [cache](./caching.md) that refreshes with Redis, also create the bucket they are stored in:
+
+```bash
+nats kv add locks
+```
+
+## Installing NATS CLI
+
+**macOS**
+
+```bash
 brew install nats-io/nats-tools/nats
 ```
 
-#### Windows
-
-**Option 1: Using Scoop (if you have Scoop installed)**
+**Windows**, with [Scoop](https://scoop.sh)
 
 ```powershell
 scoop bucket add extras
 scoop install extras/natscli
 ```
 
-**Option 2: Manual Installation**
+**Anything else:** download it from the [releases page](https://github.com/nats-io/natscli/releases) and put it on your `PATH`.
 
-1. Download the latest NATS CLI release from the [official NATS CLI releases page](https://github.com/nats-io/natscli/releases)
-2. Extract the `nats-<version>-windows-amd64.zip` file
-3. Add the directory containing `nats.exe` to your system PATH:
-   - Press `Win + R`, type `sysdm.cpl`, and press Enter
-   - Go to the "Advanced" tab and click "Environment Variables"
-   - Under "System variables," select "Path" and click "Edit"
-   - Click "New" and add the path to the directory containing `nats.exe`
-   - Click "OK" to save changes
-4. Verify installation by opening a new command prompt and running:
-   ```powershell
-   nats --version
-   ```
-
-#### Setting up a local context (Optional but recommended)
-
-After installing the NATS CLI, you can create a context pointing to your local NATS instance:
+The CLI uses `nats://127.0.0.1:4222` unless you tell it otherwise. If you work with several servers, save each as a context:
 
 ```bash
-# Create a context named 'local' pointing to the local NATS server
 nats context save local --server=nats://127.0.0.1:4222
-
-# Set 'local' as the default context
 nats context select local
 ```
 
-> **Note:** The NATS CLI will automatically connect to `nats://127.0.0.1:4222` by default, so setting up a context is optional. However, it's useful for managing multiple environments or when you need to switch between different NATS servers.
+## Troubleshooting
 
-## ✨ New Projects (Recommended)
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Cannot connect to NATS, retrying` | NATS is not running, or `NATS_URL` is wrong | Check with `nats server check connection` |
+| `address already in use` | Another program uses port 8080 | Set `REST_PORT` |
+| `NATS consumers are disabled` | The default | `ENABLE_NATS_CONSUMERS=True` |
+| The log is JSON | `DOTNET_ENVIRONMENT` is `Production` by default | Set it to `Development` |
 
-### GitHub Template
+## Next steps
 
-Easiest way to start with cloops.microservices especially if you are outside Connection Loops. Bootstrap from our [GitHub Template](https://github.com/connectionloops/cloops.microservices.template)
-
-### Nuget Template
-
-This is the recommended way to setup a new project within Connection Loops as we do not use GitHub for our private repos.
-
-```bash
-# install the template (If you do not have it)
-dotnet new install cloops.microservice.template
-
-# If you have the template, but want to make sure you get the latest one
-dotnet new uninstall cloops.microservice.template
-
-# Create a new project
-dotnet new cloops.microservice -n <name_of_service>
-```
-
-### 🔄 Existing Projects
-
-Add cloops.nats package reference to your `.csproj` file. Please note we deliberately want all of our consumers to stay on latest version of the SDK.
-
-```xml
-<PackageReference Include="cloops.microservices" Version="*" />
-```
-
-Once added, just to `dotnet restore` to pull in the SDK.
-
-Usage (Program.cs) -
-
-```cs
-
-using CLOOPS.microservices;
-
-var app = new App();
-await app.RunAsync();
-
-```
-
-### Custom Intro Message
-
-You can provide a custom function to generate a personalized intro message when the application starts. The function receives `BaseAppSettings` and the non-null `WebApplicationBuilder` as parameters and should return a string.
-
-```cs
-
-using CLOOPS.microservices;
-
-var app = new App((settings, builder) =>
-{
-    return $@"
-        ╔══════════════════════════════════════╗
-        ║   My Custom Application Banner       ║
-        ╚══════════════════════════════════════╝
-
-        Application: {settings.AssemblyName}
-        Environment: {builder.Environment.EnvironmentName}
-        Cluster:     {settings.Cluster}
-        NATS:        {settings.NatsURL}
-    ";
-});
-
-await app.RunAsync();
-
-```
-
-If no custom function is provided, the default CLOOPS banner will be displayed.
+- [Your first consumer](./first-consumer.md)
+- [How classes are registered](./di.md)
+- [What happens at startup and shutdown](./lifecycle.md)
 
 ---
 
-> If you would like to know more about services. Please read [services](/docs/services.md)
-
-## Next Steps
-
-- **[Automated DI setup](./di.md)**
-- [Back to documentation index](./README.md)
+[Back to documentation index](./README.md)

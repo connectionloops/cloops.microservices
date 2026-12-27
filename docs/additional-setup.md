@@ -1,94 +1,47 @@
-# 🧭 Additional Setup
+# Additional Setup
 
-After installing and configuring your microservice, there are typically several infrastructure and deployment-related tasks that need to be handled. These are usually managed at the CI/CD level, configured as one-time manual setup operations, or a combination of both.
+What a service needs in each environment that the SDK does not create for you.
 
-## 📋 Overview
+| Need | Who creates it |
+| --- | --- |
+| Database tables | The SDK, from your [migration scripts](./migrations.md) |
+| The database itself, and its user | You |
+| [Outbox](./outbox.md) and [inbox](./inbox.md) tables | The SDK, when the feature is on. You only if the app's database user may not create tables |
+| [Streams and consumers](#streams-and-consumers) | You |
+| The `locks` bucket and other [KV buckets](./kv.md) | You: `nats kv add locks` |
+| [MinIO](./min-io.md) buckets, [TigerBeetle](./tigerbeetle.md) clusters, Redis | You |
+| Environment variables and secrets | You. See [Secret management](./config.md#secret-management) |
+| Probes and shutdown time in Kubernetes | You. See [Startup probe](./rest.md#startup-probe) and [Shutdown](./rest.md#shutdown) |
 
-The following items are commonly required for a production-ready microservice deployment but are typically handled outside of the application code itself:
+## Streams and consumers
 
-1. **Database Deployments**
-2. **NATS JetStream Streams & Consumer Creation**
-3. **Secret Management Integration**
+A `[NatsConsumer]` with a consumer ID reads from a JetStream stream, through a durable consumer with that ID. **Both must exist before the service starts.** If one is missing, the process stops with `CLOOPS NATS Subscription Failed`.
 
-## 💾 Database Deployments
+A `[NatsConsumer]` without a consumer ID needs nothing.
 
-Before your microservice can run in a new environment, the database schema and any required initial data must be deployed. This includes:
+For local development, create them with the CLI:
 
-- **Schema migrations**: Creating tables, indexes, constraints, and other database objects
-- **Seed data**: Initial reference data, configuration values, or test data
-- **Database credentials**: Ensuring proper database connection strings are configured
-- **Ledger infrastructure**: Creating and operating TigerBeetle clusters when the service uses ledger/accounting workflows
+```bash
+nats stream add ORDERS --subjects "orders.>" --storage file --defaults
+nats consumer add ORDERS orders-worker --pull --filter "orders.created" --ack explicit --wait 30s --max-deliver 10 --defaults
+```
 
-### Common Approaches
+This matches `[NatsConsumer("orders.created", "orders-worker")]`.
 
-- **CI/CD pipelines**: Automated migrations run as part of deployment pipelines
-- **Database migration tools**: Using tools like Entity Framework Migrations, FluentMigrator, or database-specific migration scripts
-- **Infrastructure as Code**: Managing databases alongside application deployments using tools like Terraform, Pulumi, or cloud-native solutions
-- **TigerBeetle deployment automation**: Managing TigerBeetle replicas, cluster IDs, storage volumes, and service discovery outside the application code
+For shared environments, keep the definitions in Git and let a tool apply them. In Kubernetes that is [NACK](https://github.com/nats-io/nack), the NATS controller.
 
-> 💡 **Tip**: Consider versioning your database schema alongside your application code and running migrations as part of your deployment process.
+What to decide:
 
-## 📡 NATS JetStream Streams & Consumer Creation
+- **Subjects:** each subject belongs to one stream only. Don't include subjects you use for [request-reply](./calling-services.md#request-reply): the stream answers those requests too.
+- **How long to keep messages:** `--max-age`, `--max-bytes`. The default keeps them forever.
+- **Ack wait:** longer than your slowest handler, or set [`HeartbeatFor`](./consumer.md#retries-and-long-handlers).
+- **Max deliver:** higher than the consumer's `MaxAttempts`, or the server gives up first and nothing is logged.
+- **Duplicate window:** how long a repeated [`MsgId`](./calling-services.md#deduplication) is recognised. 2 minutes by default.
+- **Dead letters:** they need a stream too. See [Dead letters](./consumer.md#dead-letters).
 
-NATS JetStream provides persistent messaging capabilities. Your microservice may require specific streams and consumers to be configured before it can process messages correctly.
+## Deploying a schema change
 
-### What Needs to Be Set Up
-
-- **Streams**: Define where messages are stored and retention policies
-- **Consumers**: Configure how messages are delivered to your service instances
-- **Subject mappings**: Ensure stream subjects match what your application expects
-
-> Look into [Nats Controller for Kubernetes] (https://github.com/nats-io/nack) for GitOps route of setting this up in kubernetes cluster.
-
-### Common Approaches
-
-- **NATS CLI or scripts**: Using `nats` command-line tool or shell scripts to create streams and consumers
-- **Infrastructure as Code**: Defining NATS resources in Terraform, Pulumi, or similar tools
-- **Initialization containers**: Running setup scripts in Kubernetes init containers
-- **Separate configuration service**: A dedicated service that manages NATS resources
-
-> 💡 **Tip**: Consider storing your NATS configuration definitions in version control and treating them as infrastructure that should be reviewed and versioned alongside your application code.
-
-## 🔐 Secret Management Integration
-
-Your microservice likely needs access to secrets such as database credentials, API keys, or certificates. These should never be hardcoded in your application.
-
-### Common Solutions
-
-- **Doppler**: Environment-aware secret management platform
-- **HashiCorp Vault**: Enterprise secret management solution
-- **Cloud-native solutions**: AWS Secrets Manager, Azure Key Vault, Google Secret Manager
-- **Kubernetes Secrets**: Native Kubernetes secret management (with encryption at rest)
-
-### What to Configure
-
-- **Secret store connection**: How your application authenticates to the secret management system
-- **Secret rotation policies**: How often secrets are rotated and how applications handle rotation
-- **Environment-specific secrets**: Different secrets for development, staging, and production
-- **Access policies**: Ensuring services only have access to secrets they need
-
-> 💡 **Tip**: Use environment variables or configuration files that are injected at runtime rather than committing secrets to version control. Many secret management tools provide CLI or SDK integration to fetch secrets at startup.
-
-## 🎯 Implementation Notes
-
-How these tasks are implemented varies significantly based on:
-
-- **Your organization's infrastructure standards**: Whether you use Kubernetes, cloud-managed services, or on-premises solutions
-- **CI/CD platform**: GitHub Actions, GitLab CI, Azure DevOps, Jenkins, etc.
-- **Team preferences and tooling**: Different teams may have different approaches to managing infrastructure
-- **Compliance requirements**: Some industries have specific requirements for database management and secret handling
-
-Generally, these setup tasks are:
-
-- **Infrastructure concerns**: Managed separately from application code
-- **Environment-specific**: Different configurations for dev, staging, and production
-- **One-time or automated**: Either set up once per environment or automated via CI/CD
-
-## 📚 Related Documentation
-
-- **[Application Configuration](./config.md)**: How to configure your microservice
-- **[NATS Consumers](./consumer.md)**: How to define consumers in your application code
-- **[Data Persistence](./data-persistence.md)**: SQL Server, TigerBeetle, and other storage backends
+During a rolling deploy, old pods run on the new schema. Add columns and tables first, and remove old ones in a later release. See [Database migrations](./migrations.md).
 
 ---
 

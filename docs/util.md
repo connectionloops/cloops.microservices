@@ -1,317 +1,94 @@
-# Utility Functions
+# Utilities
 
-Utility functions are common helper functions that you need to use throughout your application. The `cloops.microservices` framework provides a utility class hierarchy that allows you to use framework-provided utility functions and extend them with your own application-specific utilities.
-
-## Class Hierarchy
-
-The utility class structure follows an inheritance pattern:
-
-```
-BaseNatsUtil (from CLOOPS.NATS)
-    ↓
-BaseUtil (from CLOOPS.microservices)
-    ↓
-Util (your application-specific class)
-```
-
-Your application's `Util` class should inherit from `CLOOPS.microservices.BaseUtil`, which in turn inherits from `CLOOPS.NATS.BaseNatsUtil`. This allows you to access all framework utility functions while adding your own.
-
-## Framework-Provided Utility Functions
-
-### From BaseNatsUtil (CLOOPS.NATS)
-
-These utility functions are available through the inheritance chain:
-
-#### `JsonSerializerOptions`
-
-A static property providing default JSON serializer options configured with:
-
-- **Camel case naming policy**: Property names are serialized in camelCase
-- **Case-insensitive property names**: Deserialization is case-insensitive
-- **Number handling**: Allows reading numbers from strings
-- **Enum converter**: Automatically converts enums to/from strings
-
-**Usage:**
+`BaseUtil` has the SDK's static helpers for JSON, cron and the NATS connection. Give your project its own `Util` that inherits from it, so the SDK's helpers and yours are in one place:
 
 ```csharp
-var options = Util.JsonSerializerOptions;
-// Use with JsonSerializer.Serialize/Deserialize if needed
-```
+using CLOOPS.microservices;
 
-#### `Serialize<T>(T? obj)`
+namespace YourApp;
 
-Serializes an object to a JSON string using the default serializer options.
-
-**Parameters:**
-
-- `obj`: The object to serialize (can be null)
-
-**Returns:**
-
-- A JSON string representing the object, or `null` if the input object is null
-
-**Example:**
-
-```csharp
-var person = new { Name = "John", Age = 30 };
-string json = Util.Serialize(person);
-// Result: {"name":"John","age":30}
-```
-
-#### `Deserialize<T>(string json)`
-
-Deserializes a JSON string to an object of the specified type.
-
-**Parameters:**
-
-- `json`: The JSON string to deserialize
-
-**Returns:**
-
-- An object of type `T`, or `null` if deserialization fails
-
-**Example:**
-
-```csharp
-string json = "{\"name\":\"John\",\"age\":30}";
-var person = Util.Deserialize<Person>(json);
-// Returns a Person object with Name="John" and Age=30
-```
-
-### From BaseUtil (CLOOPS.microservices)
-
-#### `GetCronExpression(string cron)`
-
-Parses a cron expression and returns a `CronExpression` object from the Cronos library.
-
-**Parameters:**
-
-- `cron`: The cron expression string (supports both 5-field and 6-field formats)
-
-**Returns:**
-
-- A `CronExpression` object that can be used to calculate next occurrences
-
-**Throws:**
-
-- `Exception` if the cron expression is invalid
-
-**Example:**
-
-```csharp
-// 5-field format (standard): minute hour day month weekday
-var cronExpr = Util.GetCronExpression("0 9 * * *"); // Every day at 9 AM
-
-// 6-field format (with seconds): second minute hour day month weekday
-var cronExpr2 = Util.GetCronExpression("0 0 9 * * *"); // Every day at 9:00:00 AM
-
-// Calculate next occurrence
-var nextRun = cronExpr.GetNextOccurrence(DateTime.UtcNow);
-```
-
-**Note:** The method automatically detects whether the cron expression uses 5 fields (standard format) or 6 fields (includes seconds) and parses accordingly.
-
-## Adding Your Own Utility Functions
-
-Each service (application) can extend the `Util` class with its own utility functions. This is done by creating a `Util` class in your application that inherits from `CLOOPS.microservices.BaseUtil`.
-
-### Basic Setup
-
-Create a `Util.cs` file in your project:
-
-```csharp
-namespace your.namespace;
-
-public class Util : CLOOPS.microservices.BaseUtil
+public class Util : BaseUtil
 {
-    // Add your application-specific utility methods here
+    public static string Truncate(string text, int maxLength) =>
+        text.Length <= maxLength ? text : text[..maxLength] + "…";
 }
 ```
 
-### Examples
+```csharp
+var json = Util.Serialize(order);         // from the SDK
+var title = Util.Truncate(order.Title, 40); // yours
+```
 
-Here are some common examples of utility functions you might add:
+New projects from the template already have this class. You can also call `BaseUtil.Serialize(...)` directly. The JSON members come from `BaseNatsUtil` in `cloops.nats`, which `BaseUtil` inherits.
 
-#### Example 1: String Formatting Utilities
+## JSON
+
+| Member | What it does |
+| --- | --- |
+| `Serialize<T>(obj)` | Returns the JSON, or `null` when `obj` is `null` |
+| `Deserialize<T>(json)` | Returns the object. **Throws `JsonException`** when the text is not valid JSON or doesn't fit `T`. Returns `null` only for the JSON `null` |
+| `JsonSerializerOptions` | The options both use. NATS messages use them too |
+
+What the options do:
+
+- Property names are written in camelCase and read in any case.
+- Enums are written as their names: `"Shipped"`. Names and numbers are both read.
+- `long` and `ulong` are written as **strings**, because JavaScript rounds large numbers. Strings and numbers are both read.
+- Numbers of any type are also read from strings.
+- `null` values are written.
 
 ```csharp
-namespace your.namespace;
+Util.Serialize(new { Id = 5L, Day = DayOfWeek.Friday, Note = (string?)null });
+// {"id":"5","day":"Friday","note":null}
+```
 
-public class Util : CLOOPS.microservices.BaseUtil
+`JsonSerializerOptions` is one shared object. Don't change it: that would change every NATS message of the service. For other rules, copy it:
+
+```csharp
+var indented = new JsonSerializerOptions(Util.JsonSerializerOptions) { WriteIndented = true };
+```
+
+To call an API that uses the same style, pass it to .NET's own methods: `response.Content.ReadFromJsonAsync<Order>(Util.JsonSerializerOptions, ct)`.
+
+## Cron
+
+| Member | What it does |
+| --- | --- |
+| `GetCronExpression(cron)` | Parses five fields, six with seconds first, or a macro such as `@hourly`. Throws `CronFormatException` when it is invalid |
+| `AwaitUntilNextOccurrenceAsync(...)` | An extension method on the result, in the namespace `CLOOPS.microservices.Extensions`. Waits for the next occurrence. See [Writing the loop yourself](./background-jobs.md#writing-the-loop-yourself) |
+
+```csharp
+var schedule = Util.GetCronExpression("0 9 * * *"); // every day at 09:00
+DateTimeOffset? next = schedule.GetNextOccurrence(DateTimeOffset.UtcNow, TimeZoneInfo.Local);
+```
+
+To run a job on a schedule, use [`CronBackgroundService`](./background-jobs.md) instead.
+
+## NATS connection
+
+For code that needs NATS while the app is starting. Handlers and requests don't need these.
+
+| Member | What it does |
+| --- | --- |
+| `IsNatsConnected(client)` | `true` when the connection is open now. `false` for a `null` client |
+| `WaitForNatsConnectionAsync(client, ct, timeout, pollInterval)` | Waits for an open connection. Returns `false` on a timeout, on cancellation or for a `null` client. It does not throw |
+| `NatsConnectionWaitTimeout` | The default `timeout`: 60 seconds |
+| `NatsConnectionPollInterval` | The default `pollInterval`: 250 ms |
+
+```csharp
+if (!await Util.WaitForNatsConnectionAsync(nats, ct, timeout: TimeSpan.FromSeconds(10)))
 {
-    /// <summary>
-    /// Formats a phone number to a standard format
-    /// </summary>
-    public static string FormatPhoneNumber(string phoneNumber)
-    {
-        if (string.IsNullOrWhiteSpace(phoneNumber))
-            return string.Empty;
-
-        // Remove all non-digit characters
-        var digits = new string(phoneNumber.Where(char.IsDigit).ToArray());
-
-        // Format as (XXX) XXX-XXXX
-        if (digits.Length == 10)
-        {
-            return $"({digits[0..3]}) {digits[3..6]}-{digits[6..10]}";
-        }
-
-        return phoneNumber;
-    }
-
-    /// <summary>
-    /// Truncates a string to a maximum length with ellipsis
-    /// </summary>
-    public static string Truncate(string text, int maxLength)
-    {
-        if (string.IsNullOrEmpty(text) || text.Length <= maxLength)
-            return text ?? string.Empty;
-
-        return text[..(maxLength - 3)] + "...";
-    }
+    logger.LogWarning("NATS is not connected yet");
 }
 ```
 
-#### Example 2: Date/Time Utilities
+## Types
+
+`IsAssignableToOpenGeneric(type, openGenericType)` tells whether a class inherits from an open generic class, also through its base classes. It does not look at interfaces.
 
 ```csharp
-namespace your.namespace;
-
-public class Util : CLOOPS.microservices.BaseUtil
-{
-    /// <summary>
-    /// Converts UTC time to a specific timezone
-    /// </summary>
-    public static DateTime ConvertToTimezone(DateTime utcTime, string timezoneId)
-    {
-        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(timezoneId);
-        return TimeZoneInfo.ConvertTimeFromUtc(utcTime, timeZone);
-    }
-
-    /// <summary>
-    /// Gets the start of the day for a given date
-    /// </summary>
-    public static DateTime StartOfDay(DateTime date)
-    {
-        return date.Date;
-    }
-
-    /// <summary>
-    /// Gets the end of the day for a given date
-    /// </summary>
-    public static DateTime EndOfDay(DateTime date)
-    {
-        return date.Date.AddDays(1).AddTicks(-1);
-    }
-}
+var isCache = Util.IsAssignableToOpenGeneric(typeof(OrderCache), typeof(BaseCacheService<>)); // true
 ```
-
-#### Example 3: Data Transformation Utilities
-
-```csharp
-namespace your.namespace;
-
-public class Util : CLOOPS.microservices.BaseUtil
-{
-    /// <summary>
-    /// Converts a dictionary to a query string
-    /// </summary>
-    public static string ToQueryString(Dictionary<string, string> parameters)
-    {
-        if (parameters == null || parameters.Count == 0)
-            return string.Empty;
-
-        return "?" + string.Join("&",
-            parameters.Select(kvp => $"{Uri.EscapeDataString(kvp.Key)}={Uri.EscapeDataString(kvp.Value)}"));
-    }
-
-    /// <summary>
-    /// Safely converts a string to an integer
-    /// </summary>
-    public static int? SafeParseInt(string value)
-    {
-        if (int.TryParse(value, out var result))
-            return result;
-        return null;
-    }
-}
-```
-
-#### Example 5: Using Framework Utilities in Your Custom Functions
-
-You can combine framework utilities with your own logic:
-
-```csharp
-namespace your.namespace;
-
-public class Util : CLOOPS.microservices.BaseUtil
-{
-    /// <summary>
-    /// Serializes an object to JSON and then encodes it as Base64
-    /// </summary>
-    public static string SerializeToBase64<T>(T obj)
-    {
-        var json = Serialize(obj); // Uses inherited Serialize method
-        if (json == null)
-            return string.Empty;
-
-        var bytes = System.Text.Encoding.UTF8.GetBytes(json);
-        return Convert.ToBase64String(bytes);
-    }
-
-    /// <summary>
-    /// Deserializes a Base64-encoded JSON string
-    /// </summary>
-    public static T? DeserializeFromBase64<T>(string base64Json)
-    {
-        try
-        {
-            var bytes = Convert.FromBase64String(base64Json);
-            var json = System.Text.Encoding.UTF8.GetString(bytes);
-            return Deserialize<T>(json); // Uses inherited Deserialize method
-        }
-        catch
-        {
-            return default(T);
-        }
-    }
-}
-```
-
-## Usage in Your Application
-
-Once you've created your `Util` class, you can use both framework and custom utilities throughout your application:
-
-```csharp
-// Using framework utilities
-var json = Util.Serialize(myObject);
-var cron = Util.GetCronExpression("0 9 * * *");
-
-// Using your custom utilities
-var formattedPhone = Util.FormatPhoneNumber("1234567890");
-var isValid = Util.IsValidEmail("user@example.com");
-```
-
-## Best Practices
-
-1. **Keep utilities stateless**: Utility functions should be static and not depend on instance state
-2. **Add XML documentation**: Document your utility functions with `<summary>` tags for better IntelliSense support
-3. **Handle null/edge cases**: Always validate inputs and handle null values appropriately
-4. **Use meaningful names**: Choose clear, descriptive names for your utility functions
-5. **Group related functions**: Consider organizing utilities into separate classes if you have many related functions (e.g., `StringUtil`, `DateTimeUtil`, etc.)
-6. **Test your utilities**: Write unit tests for your custom utility functions to ensure they work correctly
-
-## Summary
-
-The utility class system provides:
-
-- ✅ Access to framework-provided JSON serialization utilities
-- ✅ Access to cron expression parsing utilities
-- ✅ Ability to extend with your own application-specific utilities
-- ✅ Consistent access pattern through a single `Util` class
-- ✅ Inheritance-based organization for easy discovery
-
-By following this pattern, you can build a comprehensive utility library that combines framework capabilities with your application's specific needs.
 
 ---
 

@@ -1,0 +1,50 @@
+# Throwaway servers for the integration tests, on the ports the CI environment variables point at:
+#   docker compose -f tests/compose.yml up --detach --wait
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: Str0ng!Passw0rd
+      MSSQL_PID: Developer
+    ports: ["127.0.0.1:14333:1433"]
+    healthcheck:
+      test: /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1"
+      interval: 2s
+      retries: 60
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: pgpass
+    ports: ["127.0.0.1:15432:5432"]
+    healthcheck:
+      # Over TCP, because the image first runs a socket-only server to initialise itself.
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 2s
+      retries: 60
+
+  nats: # has no shell for a health check; it is up within milliseconds
+    image: nats:2.14
+    command: -js
+    ports: ["127.0.0.1:14222:4222"]
+
+  minio:
+    # MinIO stopped publishing images. This one has no shell, so a health check has to run outside it.
+    image: cleanstart/minio:latest
+    command: server /data
+    tmpfs: /data
+    environment:
+      MINIO_ROOT_USER: cloops-test
+      MINIO_ROOT_PASSWORD: cloops-test-secret
+    ports: ["127.0.0.1:19000:9000"]
+
+  manticore:
+    image: manticoresearch/manticore:29.9.0
+    tty: true
+    ports: ["127.0.0.1:19308:9308"]
+    healthcheck:
+      test: mysql -h 127.0.0.1 -P 9306 -e "SHOW STATUS"
+      interval: 2s
+      retries: 60

@@ -2,15 +2,15 @@
 
 An opinionated library to build highly available, lean and scalable cloud native microservices using [NATS](https://nats.io/) as the primary communication layer.
 
-See [Change Log](/docs/change-log.md) for change log and what's new.
+See the [Change Log](https://github.com/connectionloops/cloops.microservices/blob/main/docs/change-log.md) for what's new and how to upgrade, and the [Roadmap](https://github.com/connectionloops/cloops.microservices/blob/main/docs/roadmap.md) for what is not there yet.
 
-> versions 1.1.14 and above target .net 10. If you need .net 9, please use 1.1.13.
+> The current version targets both .net 10 and .net 11. Versions 1.1.15 and above support .net 10. If you need .net 9, please use 1.1.13.
 
 ## 🎯 Overview
 
-Minimize undifferentiated work and get all the bells and whistles for a lean, high-performance, and scalable microservices setup. Check out the [docs](/docs/README.md) for detailed guides.
+Minimize undifferentiated work and get all the bells and whistles for a lean, high-performance, and scalable microservices setup. Check out the [docs](https://github.com/connectionloops/cloops.microservices/blob/main/docs/README.md) for detailed guides.
 
-> This SDK uses NATS as the primary way for services to communicate. Lightweight REST support is included for Kubernetes probes and webhook ingress. See [REST Support](/docs/rest.md) for more details.
+> This SDK uses NATS as the primary way for services to communicate. Lightweight REST support is included for Kubernetes probes and webhook ingress. See [REST Support](https://github.com/connectionloops/cloops.microservices/blob/main/docs/rest.md) for more details.
 
 ### 🚀 Why C# for Microservices?
 
@@ -37,9 +37,11 @@ Modern C# is an excellent choice for building microservices! It's lean, fast, an
 
 ## 📖 Documentation
 
-Comprehensive guides available in the [docs](/docs) directory.
+Comprehensive guides available in the [docs](https://github.com/connectionloops/cloops.microservices/tree/main/docs) directory.
 
-For data persistence, see [SQL database operations](/docs/db.md) and [TigerBeetle ledger database usage](/docs/tigerbeetle.md).
+For data persistence, see [which store to choose](https://github.com/connectionloops/cloops.microservices/blob/main/docs/data-persistence.md): SQL Server or PostgreSQL, TigerBeetle, Manticore, NATS KV or MinIO.
+
+For messages that must not be lost or handled twice, start with [Reliable Messaging](https://github.com/connectionloops/cloops.microservices/blob/main/docs/reliable-messaging.md): outbox, inbox and dead letters.
 
 > This SDK is built on [cloops.nats](https://github.com/connectionloops/cloops.nats), which provides annotation-based consumer definitions and foundational features.
 

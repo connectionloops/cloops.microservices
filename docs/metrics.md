@@ -1,467 +1,285 @@
 # Metrics
 
-The `cloops.microservices` SDK provides built-in metrics collection using [System.Diagnostics.Metrics](https://learn.microsoft.com/en-us/dotnet/core/diagnostics/metrics), integrated with OpenTelemetry for observability. This enables you to monitor your microservice's performance, track business metrics, and export data to various observability platforms.
+Every service exports metrics for its NATS handlers, REST calls, HTTP and database calls, caches, queues and the .NET runtime. You only write code for your own business numbers.
 
-## Table of Contents
+## Turn it on
 
-1. [Overview](#overview)
-2. [Out-of-the-Box Metrics](#out-of-the-box-metrics)
-3. [Creating Custom Metrics](#creating-custom-metrics)
-4. [Using Metrics in Your Services](#using-metrics-in-your-services)
-5. [OpenTelemetry Integration](#opentelemetry-integration)
-6. [Metric Types](#metric-types)
-7. [Best Practices](#best-practices)
+### Configuration
 
-## Overview
+Set `OTELENDPOINT` to the OTLP **gRPC** address of a collector such as [Alloy](https://grafana.com/docs/alloy/latest/), for example `http://alloy:4317`. If the collector needs headers, set `OTELHEADERS` to `key1=value1,key2=value2`. See [settings](./config.md#app).
 
-The SDK provides two types of metrics:
+The collector passes the metrics on to VictoriaMetrics, Prometheus or another store. There is no `/metrics` endpoint to scrape. The same endpoint receives [traces](./tracing.md).
 
-1. **Automatic NATS Metrics**: Automatically tracked for all NATS message handlers
-2. **Custom Application Metrics**: Metrics you define for your business logic
+Without `OTELENDPOINT` nothing is collected or exported.
 
-All metrics are automatically exported via OpenTelemetry if configured, making them available to:
+Metrics are sent every 60 seconds, and once more at [shutdown](./lifecycle.md). The standard variable `OTEL_METRIC_EXPORT_INTERVAL` changes the interval, in milliseconds.
 
-- VictoriaMetrics / Prometheus -> Grafana
-- Application Insights
-- Any OTLP-compatible observability platform
+## What to alert on
 
-## Out-of-the-Box Metrics
+| Metric | Alert when |
+| --- | --- |
+| `nats_consumer_dead_letters` | It increases: a message needs attention |
+| `nats_consumer_terminations` | It increases, for consumers without a dead-letter subject: a message was given up |
+| `nats_consumer_pending` | It keeps growing: handlers are too slow or stuck |
+| `nats_sub_msg_process` | The share with `status="fail"` is high |
+| `http.server.request.duration` | The share of 5xx responses is high, or p95 is too slow |
+| `outbox_oldest_age` | It keeps growing: events are not being published |
+| `background_queue_depth` | It stays near the capacity of the queue |
+| `cache_refresh_failures_total` | It keeps increasing |
 
-The SDK automatically provides `NatsMetricsService` which tracks NATS message processing performance. This service is automatically registered when you configure NATS in your application.
+## Every metric
 
-### Available NATS Metrics
+These are the names the service sends. Your store [may show them differently](#names-in-prometheus).
 
-The `NatsMetricsService` automatically tracks the following metric:
+### NATS Metrics
 
-**`nats_sub_msg_process_milliseconds`** (Histogram)
+From `cloops.nats`, on the meter `NatsMetrics`. `consumer` is the durable consumer ID, or `{subject}-{queue group}` for a core subscription. `fn` is the name of the handler method.
 
-- **Description**: Time taken to process a NATS subscription message
-- **Unit**: Milliseconds
-- **Labels/Tags**:
-  - `fn`: Function name that processed the message
-  - `status`: Execution status (`success` or `fail`)
-  - `retryable`: Whether the failure is retryable (`true` or `false`)
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `nats_sub_msg_process` | Histogram, ms | Time a handler took, in whole milliseconds. Labels: `fn`, `status` (`success` or `fail`), `retryable` (`true` if the message will come again) |
+| `nats_consumer_pending` | Gauge | Messages waiting in the stream, as of the last message received. JetStream only |
+| `nats_consumer_in_flight` | Gauge | Handlers running now |
+| `nats_consumer_retries` | Counter | JetStream messages that will be delivered again after a failure. Also has `fn` |
+| `nats_consumer_terminations` | Counter | JetStream messages given up on. Also has `fn`. Alert on this one, unless the consumer sets `DeadLetter` |
+| `nats_consumer_dead_letters` | Counter | JetStream messages stored on a [dead-letter](./dead-letters.md#alert-on-it) subject. Also has `fn`. Alert on this one |
 
-This histogram automatically generates three metric series:
+The last five have the label `consumer`. A histogram also counts, so `nats_sub_msg_process` gives you the number of messages per handler.
 
-- `nats_sub_msg_process_milliseconds_count`: Total count of messages processed
-- `nats_sub_msg_process_milliseconds_sum`: Sum of all processing durations
-- `nats_sub_msg_process_milliseconds_bucket`: Histogram buckets for quantile calculations (p50, p95, p99, etc.)
+### REST Metrics
 
-### Automatic Tracking
+From ASP.NET Core:
 
-Metrics are automatically recorded for all NATS message handlers. You don't need to do anything - the SDK handles it:
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `http.server.request.duration` | Histogram, seconds | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `network.protocol.version`, `error.type` |
+| `http.server.active_requests` | UpDownCounter | `http.request.method`, `url.scheme` |
 
-```csharp
-using CLOOPS.NATS.Attributes;
-using CLOOPS.NATS;
+`http.route` is the route template (`/orders/{id}`), never the actual path, so label values stay bounded. `/healthz` and `/readyz` are left out of the duration histogram.
 
-namespace YourApp.Services;
+### Outbox Metrics
 
-public class OrderService
-{
-    [NatsConsumer("orders.process")]
-    public async Task<NatsAck> ProcessOrder(NatsMsg<Order> msg, CancellationToken ct)
-    {
-        // Your business logic here
-        await ProcessOrderAsync(msg.Data);
+On the `AppMetrics` meter, when the [outbox](./outbox.md) is on:
 
-        // Metrics are automatically recorded:
-        // - Processing duration
-        // - Success/failure status
-        // - Function name (ProcessOrder)
-        return NatsAck.Success;
-    }
-}
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `outbox_oldest_age` | Gauge, seconds | Age of the oldest event. [Alert on this one](./outbox.md#watch-it) |
+| `outbox_backlog` | Gauge | Events waiting |
+| `outbox_published_total` | Counter | Events stored by a stream |
+| `outbox_failures_total` | Counter | Failed attempts to publish an event |
+
+Every pod reports the same gauges for the shared table, so use `max`, not `sum`.
+
+### Queue Metrics
+
+On the `AppMetrics` meter, with the label `queue`. See [background work queues](./background-work-queues.md).
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `background_queue_depth` | Gauge | Jobs waiting, not counting the ones running |
+| `background_queue_job` | Histogram, ms | Time a job took, including failed ones |
+| `background_queue_failures` | Counter | Jobs that threw |
+
+### Cache Metrics
+
+On the `AppMetrics` meter, with the label `cache`. See [caching](./caching.md).
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `cache_requests_total` | Counter | Calls to `GetAsync` |
+| `cache_misses_total` | Counter | Reads that ran `HydrateSingleAsync`. L1 and L2 hits are not told apart |
+| `cache_refresh` | Histogram, ms | Time a bulk refresh took, loading included |
+| `cache_refresh_entries` | Gauge | Entries the last bulk refresh returned |
+| `cache_refresh_failures_total` | Counter | Refreshes that failed, could not reach the lock service, or did not store every entry |
+
+### HTTP client metrics
+
+From .NET, for every `HttpClient`. The exporter's own calls to the collector are included, so filter on `server.address`.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `http.client.request.duration` | Histogram, seconds | `http.request.method`, `http.response.status_code`, `server.address`, `server.port`, `url.scheme`, `network.protocol.version`, `error.type` |
+| `http.client.active_requests` | UpDownCounter | `http.request.method`, `server.address`, `server.port`, `url.scheme` |
+| `http.client.open_connections` | UpDownCounter | `http.connection.state` (`active` or `idle`), `server.address`, `network.peer.address` and others |
+| `http.client.connection.duration` | Histogram, seconds | `server.address`, `network.peer.address` and others |
+| `http.client.request.time_in_queue` | Histogram, seconds | Time spent waiting for a free connection. `server.address`, `http.request.method` and others |
+| `dns.lookup.duration` | Histogram, seconds | `dns.question.name`, `error.type` |
+
+### Database metrics
+
+SQL Server reports one metric:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `db.client.operation.duration` | Histogram, seconds | `db.system.name` = `microsoft.sql_server`, `db.namespace` (database), `db.query.summary` (such as `select orders`), `server.address`, `server.port`; on errors `error.type` and `db.response.status_code` |
+
+PostgreSQL metrics come from Npgsql, when `CNSTR` is set. All have `db.client.connection.pool.name`, which is the connection string without the password:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `db.client.operation.duration` | Histogram, seconds | Time a command took. `db.system.name` = `postgresql` |
+| `db.client.operation.failed` | Counter | Commands that failed |
+| `db.client.operation.npgsql.executing` | UpDownCounter | Commands running now |
+| `db.client.connection.count` | UpDownCounter | Connections by `db.client.connection.state` (`idle` or `used`) |
+| `db.client.connection.max` | UpDownCounter | Largest number of connections the pool allows |
+| `db.client.connection.npgsql.create_time` | Histogram, seconds | Time to open a connection |
+| `db.client.operation.npgsql.bytes_read`, `.bytes_written` | Counter | Network traffic |
+| `db.client.operation.npgsql.prepared_ratio` | Gauge | Share of commands that were prepared |
+
+If `db.client.connection.count` in state `used` stays at `db.client.connection.max`, calls wait for a connection.
+
+### Runtime metrics
+
+From .NET. The most useful ones:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `dotnet.process.cpu.time` | Counter, seconds | CPU used, by `cpu.mode` |
+| `dotnet.process.memory.working_set` | UpDownCounter, bytes | Memory of the process |
+| `dotnet.gc.last_collection.heap.size` | UpDownCounter, bytes | Managed heap, by `gc.heap.generation` |
+| `dotnet.gc.pause.time` | Counter, seconds | Time the process was paused by garbage collection |
+| `dotnet.gc.heap.total_allocated` | Counter, bytes | Memory allocated |
+| `dotnet.thread_pool.queue.length` | UpDownCounter | Work waiting for a thread. If it stays above 0, something blocks threads |
+| `dotnet.thread_pool.thread.count` | UpDownCounter | Threads in the pool |
+| `dotnet.exceptions` | Counter | Exceptions thrown, also handled ones, by `error.type` |
+| `dotnet.monitor.lock_contentions` | Counter | Times a thread had to wait for a `lock` |
+
+The rest covers garbage collections (`dotnet.gc.collections`, `dotnet.gc.last_collection.*`), the JIT compiler (`dotnet.jit.*`), assemblies, timers, CPU count and completed thread-pool work. See [.NET runtime metrics](https://learn.microsoft.com/en-us/dotnet/core/diagnostics/built-in-metrics-runtime).
+
+## Names in Prometheus
+
+Most collectors rename metrics for Prometheus: dots become `_`, the unit is added, and counters end in `_total`. These names were checked with the OpenTelemetry Collector's Prometheus exporter:
+
+| Sent | In Prometheus |
+| --- | --- |
+| `nats_sub_msg_process` | `nats_sub_msg_process_milliseconds_count`, `_sum` and `_bucket` |
+| `nats_consumer_retries` | `nats_consumer_retries_total` |
+| `nats_consumer_pending` | `nats_consumer_pending` |
+| `http.server.request.duration` | `http_server_request_duration_seconds_count`, `_sum` and `_bucket` |
+| `cache_refresh` | `cache_refresh_milliseconds_count`, `_sum` and `_bucket` |
+| `cache_requests_total` | `cache_requests_total` |
+| `outbox_oldest_age` | `outbox_oldest_age_seconds` |
+
+A store that does not add units keeps the name as sent. If a query finds nothing, search your store for the first words of the name.
+
+Histogram buckets of the metrics in milliseconds end at 10 seconds. Anything slower is only known to be "more than 10 seconds".
+
+### Labels that identify the service
+
+The SDK describes the service with these resource attributes:
+
+| Attribute | Value |
+| --- | --- |
+| `service.name`, `app`, `job` | Your assembly name |
+| `service.version` | Your assembly version |
+| `service.instance.id` | Machine name, which is the pod name in Kubernetes |
+| `cluster` | The `CLUSTER` setting |
+
+Prometheus shows them as the labels `job` and `instance` on every metric. The others are on the metric `target_info`, unless your collector copies them to all.
+
+## Useful queries
+
+These use the Prometheus names above.
+
+```promql
+# Messages per second, by handler
+sum by (fn) (rate(nats_sub_msg_process_milliseconds_count{job="orders"}[5m]))
+
+# Share of failed messages, by handler
+sum by (fn) (rate(nats_sub_msg_process_milliseconds_count{job="orders", status="fail"}[5m]))
+  / sum by (fn) (rate(nats_sub_msg_process_milliseconds_count{job="orders"}[5m]))
+
+# p95 of a REST route, in seconds
+histogram_quantile(0.95, sum by (le, http_route) (rate(http_server_request_duration_seconds_bucket{job="orders"}[5m])))
+
+# Backlog per consumer. All pods report the same stream, so use max
+max by (consumer) (nats_consumer_pending{job="orders"})
+
+# Hit ratio of each cache
+1 - sum by (cache) (rate(cache_misses_total{job="orders"}[5m]))
+  / sum by (cache) (rate(cache_requests_total{job="orders"}[5m]))
 ```
 
-The SDK automatically tracks:
+## Your own metrics
 
-- How long each handler takes to execute
-- Request counts for each handler.
-- Whether the handler succeeded or failed
-- Whether failures are retryable
-- The function name for filtering and aggregation
+First check that no metric above already has the answer. The number of processed messages, for example, is in `nats_sub_msg_process`.
 
-## Creating Custom Metrics
-
-While the SDK provides automatic NATS metrics, you'll often need to track custom business metrics. The SDK makes this easy by providing a template and automatic OpenTelemetry integration.
-
-### Step 1: Create Your Metrics Service
-
-Create a service class that defines your custom metrics. The SDK automatically discovers and registers services in namespaces ending with `Services`:
+Create instruments on a meter named `AppMetrics`, which the SDK exports. A class in a [`.Services` namespace](./services.md) is registered for you:
 
 ```csharp
 using System.Diagnostics.Metrics;
 
 namespace YourApp.Services;
 
-public class AppMetricsService
+public sealed class OrderMetrics
 {
-    private readonly Meter _meter;
+    private readonly Counter<long> placed;
+    private readonly Histogram<double> value;
 
-    // Define your custom metrics as properties
-    public Counter<long> OrdersProcessed { get; }
-    public Histogram<double> OrderProcessingTime { get; }
-    public Counter<long> DatabaseErrors { get; }
-
-    public AppMetricsService()
+    public OrderMetrics(IMeterFactory meters)
     {
-        // Create a meter with the name "AppMetrics"
-        // This name must match what's configured in OpenTelemetry
-        _meter = new Meter("AppMetrics");
-
-        // Create a counter for tracking order counts
-        OrdersProcessed = _meter.CreateCounter<long>(
-            "orders_processed_total",
-            "count",
-            "Total number of orders processed"
-        );
-
-        // Create a histogram for tracking processing time
-        OrderProcessingTime = _meter.CreateHistogram<double>(
-            "order_processing_duration",
-            "ms",
-            "Time taken to process an order in milliseconds"
-        );
-
-        // Create a counter for tracking errors
-        DatabaseErrors = _meter.CreateCounter<long>(
-            "database_errors_total",
-            "count",
-            "Total number of database errors"
-        );
+        var meter = meters.Create("AppMetrics");
+        placed = meter.CreateCounter<long>("orders_placed", description: "Orders placed");
+        value = meter.CreateHistogram<double>("order_value", "EUR", "Value of an order");
     }
 
-    // Helper methods to record metrics with tags
-    public void RecordOrderProcessed(string orderType, string status)
+    public void OrderPlaced(string channel, double amount)
     {
-        var tags = new KeyValuePair<string, object?>[]
-        {
-            new("order_type", orderType),
-            new("status", status)
-        };
-        OrdersProcessed.Add(1, tags.AsSpan());
-    }
-
-    public void RecordOrderProcessingTime(double durationMs, string orderType)
-    {
-        var tags = new KeyValuePair<string, object?>[]
-        {
-            new("order_type", orderType)
-        };
-        OrderProcessingTime.Record(durationMs, tags.AsSpan());
-    }
-
-    public void RecordDatabaseError(string operation, string errorType)
-    {
-        var tags = new KeyValuePair<string, object?>[]
-        {
-            new("operation", operation),
-            new("error_type", errorType)
-        };
-        DatabaseErrors.Add(1, tags.AsSpan());
+        placed.Add(1, new KeyValuePair<string, object?>("channel", channel));
+        value.Record(amount, new KeyValuePair<string, object?>("channel", channel));
     }
 }
 ```
 
-> Important: Don't forget to create the service in `.*.services` namespace for the framework to detect and register it.
+Inject `OrderMetrics` where the event happens and call `OrderPlaced("web", 49.95)`.
 
-### Step 2: Use Your Metrics Service
+| Use | For |
+| --- | --- |
+| `CreateCounter` | Things you count. Only goes up |
+| `CreateHistogram` | Durations and sizes, when you want percentiles |
+| `CreateObservableGauge` | A current value, read by a callback at each export |
+| `CreateUpDownCounter` | A current value that you add to and subtract from |
 
-Inject your metrics service into other services and use it to record metrics:
+- **Label values must come from a small, fixed set**, such as a status or a channel. A customer or order ID creates a new series each time.
+- **Leave out the unit for plain counts** and don't put `_total` in the name; Prometheus adds it.
 
-```csharp
-using Microsoft.Extensions.Logging;
-
-namespace YourApp.Services;
-
-public class OrderService
-{
-    private readonly ILogger<OrderService> _logger;
-    private readonly AppMetricsService _metrics;
-
-    public OrderService(ILogger<OrderService> logger, AppMetricsService metrics)
-    {
-        _logger = logger;
-        _metrics = metrics;
-    }
-
-    [NatsConsumer("orders.process")]
-    public async Task<NatsAck> ProcessOrder(NatsMsg<Order> msg, CancellationToken ct)
-    {
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-
-        try
-        {
-            await ProcessOrderAsync(msg.Data);
-
-            // Record success metrics
-            _metrics.RecordOrderProcessed(msg.Data.OrderType, "success");
-            _metrics.RecordOrderProcessingTime(stopwatch.ElapsedMilliseconds, msg.Data.OrderType);
-
-            return NatsAck.Success;
-        }
-        catch (Exception ex)
-        {
-            // Record failure metrics
-            _metrics.RecordOrderProcessed(msg.Data.OrderType, "failed");
-            _logger.LogError(ex, "Failed to process order");
-            return NatsAck.Fail;
-        }
-    }
-}
-```
-
-### Important: Meter Name
-
-**Critical**: Your custom metrics service must use the meter name `"AppMetrics"`. This is automatically configured in the SDK's OpenTelemetry setup. If you use a different meter name, you'll need to manually add it to the OpenTelemetry configuration.
-
-> Do not create custom metrics for the sake of creating custom metrics. If its genuinely something that is not captured via NATS metrics, then only consider creating custom metric. For instance, above example is a bad choice to create custom metrics. We deliberately added that to show you what NOT to do. the orders processed could have been easily captured via existing NATS metrics through `nats_sub_msg_process_milliseconds_count` and applying filter on fn (function name) = `ProcessOrder`
-
-## More on Using Custom Metrics in Your Services
-
-### Dependency Injection
-
-The SDK automatically registers your metrics service through dependency injection. Simply inject it into your services:
+The default buckets, 0 to 10000, suit milliseconds. For other ranges, set your own:
 
 ```csharp
-public class MyService
-{
-    private readonly AppMetricsService _metrics;
-
-    public MyService(AppMetricsService metrics)
-    {
-        _metrics = metrics;
-    }
-}
+var meter = meters.Create("AppMetrics");
+var size = meter.CreateHistogram<long>("order_lines", advice: new InstrumentAdvice<long> { HistogramBucketBoundaries = [1, 2, 5, 10, 50, 100] });
 ```
 
-### Recording Metrics
+### Another meter
 
-Use the helper methods you defined in your metrics service, or record metrics directly:
+To export a library's meter, or your own under another name, add it in `Program.cs`:
 
 ```csharp
-// Using helper methods (recommended)
-_metrics.RecordOrderProcessed("premium", "success");
+using CLOOPS.microservices;
+using OpenTelemetry.Metrics;
 
-// Or record directly
-var tags = new KeyValuePair<string, object?>[]
-{
-    new("region", "us-east"),
-    new("tier", "premium")
-};
-_metrics.OrdersProcessed.Add(1, tags.AsSpan());
+var app = new App();
+app.builder.Services.ConfigureOpenTelemetryMeterProvider(metrics => metrics.AddMeter("YourApp.Billing"));
+await app.RunAsync();
 ```
 
-### Example: Background Service with Metrics
+### `INatsMetricsService`
 
-Here's a complete example of a background service using custom metrics:
+This is the service that records the NATS metrics. It is registered when `NATS_URL` is set, and `[NatsConsumer]` handlers use it for you. Two cases need it:
 
-```csharp
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
+- **You read messages without `[NatsConsumer]`**, for example with your own subscription. Inject it and call `RecordNatsSubMsgProcessMs(duration, fn, status, retryable)`, so this work appears next to your other handlers. `RecordRetry`, `RecordTermination` and `RecordDeadLetters` add to the counters, and `TrackConsumer` supplies the values of the two gauges.
+- **You want to record handler results differently**, or not at all. Register your own implementation after `new App()` with `app.builder.Services.AddSingleton<INatsMetricsService, YourMetrics>()`. It replaces the SDK's. The methods you don't implement do nothing, except `RecordNatsSubMsgProcessMs` and the `natsSubMsgProcessMs` histogram, which are required. Name your meter `NatsMetrics` or `AppMetrics`, or it is not exported.
 
-namespace YourApp.Services.Background;
+## Troubleshooting
 
-public class CleanupService : BackgroundService
-{
-    private readonly ILogger<CleanupService> _logger;
-    private readonly IDB _db;
-    private readonly AppMetricsService _metrics;
-
-    public CleanupService(
-        ILogger<CleanupService> logger,
-        IDB db,
-        AppMetricsService metrics)
-    {
-        _logger = logger;
-        _db = db;
-        _metrics = metrics;
-    }
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                var deletedCount = await CleanupOldRecordsAsync(stoppingToken);
-
-                // Record cleanup metrics
-                _metrics.RecordCleanupJobsCount(deletedCount);
-
-                _logger.LogInformation("Cleaned up {count} old records", deletedCount);
-
-                await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error during cleanup");
-                _metrics.RecordDatabaseError("cleanup", ex.GetType().Name);
-                await Task.Delay(TimeSpan.FromMinutes(5), stoppingToken);
-            }
-        }
-    }
-
-    private async Task<int> CleanupOldRecordsAsync(CancellationToken ct)
-    {
-        // Your cleanup logic here
-        return 0;
-    }
-}
-```
-
-## OpenTelemetry Integration
-
-The SDK automatically configures OpenTelemetry to export metrics from both `NatsMetrics` and `AppMetrics` meters. This happens in the `App` class configuration.
-
-### Configuration
-
-Metrics are automatically exported if you configure the `OtelEndpoint` in base app settings. Use below environment variables to control the destination.
-
-- `CCNPOTELENDPOINT`
-  - OTEL collector gRPC endpoint for exporting telemetry. No default.
-- `CCNPOTELHEADERS`
-  - Additional OTEL headers required when sending telemetry. No default.
-
-> You can use something like [alloy](https://grafana.com/docs/alloy/latest/) to provide the gRPC endpoint and then dump it into any metrics store of your choice. We recommend using VictoriaMetrics for metrics storage.
-
-The SDK automatically:
-
-1. Creates OpenTelemetry resource attributes (service name, version, cluster, etc.)
-2. Adds both `NatsMetrics` and `AppMetrics` meters
-3. Configures OTLP exporter if endpoint is provided
-4. Adds runtime instrumentation (GC, thread pool, etc.)
-5. Adds HTTP client and SQL client instrumentation
-
-### Exporting to Observability Platforms
-
-Your metrics are automatically exported to any OTLP-compatible platform:
-
-- **Prometheus**: Use an OTLP-to-Prometheus bridge
-- **Grafana Cloud**: Direct OTLP support
-- **Azure Application Insights**: OTLP support
-- **Datadog**: OTLP support
-- **Custom collectors**: Any OTLP-compatible collector
-
-## Metric Types
-
-The SDK uses `System.Diagnostics.Metrics`, which supports several metric types:
-
-### Counter
-
-Use for metrics that only increase (e.g., total requests, total errors):
-
-```csharp
-public Counter<long> TotalRequests { get; }
-
-// In constructor
-TotalRequests = _meter.CreateCounter<long>(
-    "requests_total",
-    "count",
-    "Total number of requests"
-);
-
-// Usage
-TotalRequests.Add(1, tags.AsSpan());
-```
-
-### Histogram
-
-Use for metrics that measure distributions (e.g., duration, size):
-
-```csharp
-public Histogram<double> RequestDuration { get; }
-
-// In constructor
-RequestDuration = _meter.CreateHistogram<double>(
-    "request_duration",
-    "ms",
-    "Request processing duration in milliseconds"
-);
-
-// Usage
-RequestDuration.Record(123.45, tags.AsSpan());
-```
-
-### Gauge
-
-Use for metrics that can go up or down (e.g., current queue size, active connections):
-
-```csharp
-public ObservableGauge<long> ActiveConnections { get; }
-
-// In constructor
-ActiveConnections = _meter.CreateObservableGauge<long>(
-    "active_connections",
-    "count",
-    "Current number of active connections",
-    () => GetCurrentConnectionCount()
-);
-```
-
-## Best Practices
-
-### 1. Use Descriptive Metric Names
-
-Follow naming conventions:
-
-- Use snake_case: `orders_processed_total`
-- Include units in the name or description: `request_duration_ms`
-- Use `_total` suffix for counters: `errors_total`
-
-### 2. Use Tags Wisely
-
-Tags (labels) allow you to filter and aggregate metrics:
-
-- Use tags for dimensions you'll query (region, status, type)
-- Don't use high-cardinality values (user IDs, request IDs) as tags
-- Keep tag values consistent across your application
-
-### 3. Record Metrics at the Right Time
-
-- Record success metrics after successful operations
-- Record failure metrics in catch blocks
-- Use `Stopwatch` for accurate duration measurements
-
-### 4. Keep Metrics Focused
-
-- Track business-critical metrics
-- Avoid over-instrumentation
-- Focus on metrics that help with debugging and monitoring
-
-### 5. Use Helper Methods
-
-Create helper methods in your metrics service for common patterns:
-
-```csharp
-public void RecordOperation(string operation, bool success, double durationMs)
-{
-    var tags = new KeyValuePair<string, object?>[]
-    {
-        new("operation", operation),
-        new("status", success ? "success" : "failure")
-    };
-
-    OperationCount.Add(1, tags.AsSpan());
-    OperationDuration.Record(durationMs, tags.AsSpan());
-}
-```
-
-### 6. Meter Name Consistency
-
-Always use `"AppMetrics"` as your meter name to ensure automatic OpenTelemetry integration. The SDK is pre-configured to export this meter.
-
-## Summary
-
-- ✅ **Automatic NATS metrics**: Tracked automatically for all message handlers
-- ✅ **Custom metrics**: Create `AppMetricsService` with meter name `"AppMetrics"`
-- ✅ **OpenTelemetry integration**: Automatically configured and exported
-- ✅ **Dependency injection**: Metrics services automatically registered
-- ✅ **Multiple metric types**: Counters, histograms, gauges supported
-
-The SDK provides a complete metrics solution out of the box, while giving you full flexibility to add custom business metrics as needed.
+| Problem | Check |
+| --- | --- |
+| No metrics arrive | Does the log say `OTELENDPOINT is not set`? The name has no underscore, and `OTEL_EXPORTER_OTLP_ENDPOINT` does not replace it |
+| It says `Configured OpenTelemetry`, but nothing arrives | Is it the gRPC port, usually 4317, and not 4318, which is HTTP? Does the address start with `http://` or `https://`? Did you wait 60 seconds? Failed exports are not logged; look at the collector's log |
+| Only your own metrics are missing | Is the meter named exactly `AppMetrics`, or [added](#another-meter)? |
+| One metric is missing | Most only appear after their first event: no retry, no `nats_consumer_retries`. Or it has [another name](#names-in-prometheus) |
+| An alert on `increase()` misses the first event | The series starts at 1, not 0. Only `nats_consumer_dead_letters` is reported as 0 from the start |
+| A total is several times too high | Pods report the same shared value, such as `nats_consumer_pending` or `outbox_backlog`. Use `max`, not `sum` |
 
 ---
 
