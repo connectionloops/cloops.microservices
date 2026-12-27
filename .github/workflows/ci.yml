@@ -134,9 +134,7 @@ jobs:
         with:
           user: ${{ vars.NUGET_USER }}
 
-      - name: Push to NuGet
-        run: dotnet nuget push ./artifacts/*.nupkg --api-key ${{ steps.nuget_login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
-
+      # Before the push: if the push fails, a version is skipped. The other way round, the next merge would reuse it.
       - name: Create GitHub Tag
         uses: actions/github-script@v8
         with:
@@ -167,6 +165,9 @@ jobs:
                 throw error;
               }
             }
+
+      - name: Push to NuGet
+        run: dotnet nuget push ./artifacts/*.nupkg --api-key ${{ steps.nuget_login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Create GitHub Release
         uses: actions/github-script@v8

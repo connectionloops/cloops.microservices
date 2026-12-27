@@ -62,7 +62,7 @@ These do **not** become dead letters:
 - a message that keeps failing without `MaxAttempts` and `MaxDeliver`. It is retried forever. The SDK warns about this at startup;
 - a core NATS message. `DeadLetter` needs a durable consumer. Without one the consumer does not start, and if other consumers are valid, nothing is logged.
 
-A nak from an exception handler, or one with its own `NakDelay`, does not count as giving up. It can go on past `MaxAttempts`.
+A nak from an exception handler, or one with its own `NakDelay`, does not count as giving up. It can go on past `MaxAttempts`. Two naks do count: one on the last delivery that the consumer's `MaxDeliver` allows, and one after a failed `Validate()`.
 
 ## What is stored
 
@@ -156,7 +156,7 @@ Your handler does not notice. It sees the original subject, payload and headers.
 
 ## When storing fails
 
-If a dead letter cannot be stored, the message is not given up on. The SDK logs `Critical`, or a warning if storing failed just before, and asks NATS to deliver it again after the last `RetryBackoff` (at least 5 seconds), or after 30 seconds without one. The handler then runs again.
+If a dead letter cannot be stored, the message is not given up on. The SDK logs `Critical`, or a warning if storing failed just before, and asks NATS to deliver it again after the last `RetryBackoff` (at least 5 seconds), or after 30 seconds without one. The handler then runs again. If the consumer has a `MaxDeliver` and it is used up, NATS does not deliver it again, so leave that at -1.
 
 **These waiting messages count towards the consumer's `MaxAckPending`** (1000 by default). When that many wait, the consumer gets nothing new, healthy messages included. So repair the dead-letter stream soon.
 
