@@ -15,6 +15,7 @@ It is highly recommended to read [TigerBeetle docs](https://docs.tigerbeetle.com
 - [Using the Client](#using-the-client)
 - [Accounts](#accounts)
 - [Transfers](#transfers)
+- [IDs From Your Own Keys](#ids-from-your-own-keys)
 - [Batching](#batching)
 - [Operational Notes](#operational-notes)
 - [Upstream Documentation](#upstream-documentation)
@@ -35,7 +36,9 @@ export TB_ADDRESSES="127.0.0.1:3000"
 export TB_CLUSTER_ID=0
 ```
 
-If `TB_ADDRESSES` is empty, the SDK does not register a TigerBeetle client.
+If `TB_ADDRESSES` is empty, the SDK does not register a TigerBeetle client. When it is set, `/readyz` also [checks TigerBeetle](./rest.md#readiness).
+
+The SDK ships the 0.18.2 client. **Upgrade the cluster to 0.18.2 or later before you deploy a service that uses it.**
 
 ## Dependency Injection
 
@@ -43,8 +46,10 @@ When `TB_ADDRESSES` contains at least one valid address, `App` registers `TigerB
 
 ```csharp
 builder.Services.AddSingleton<TigerBeetle.Client>(_ =>
-    new TigerBeetle.Client(appSettings.TigerBeetleClusterId, addresses));
+    new TigerBeetle.Client(appSettings.TigerBeetleClusterId, string.Join(",", addresses)));
 ```
+
+The client takes the replica addresses as one comma-separated string.
 
 Inject the client directly into your services:
 
@@ -145,6 +150,21 @@ Use stable transfer IDs for idempotency. If your service retries after a timeout
 
 TigerBeetle also supports pending transfers for two-phase flows. Use `TransferFlags.Pending` to reserve funds, then submit another transfer with `TransferFlags.PostPendingTransfer` or `TransferFlags.VoidPendingTransfer`.
 
+## IDs From Your Own Keys
+
+`ID.Create()` gives a new random ID. To always get the same ID for the same customer or payment, derive it with the SDK's helpers:
+
+```csharp
+using CLOOPS.microservices.Extensions;
+
+UInt128 accountId = _client.GetAccountId(customerId);             // a Guid
+UInt128 walletId = _client.GetAccountId(customerId, subType: 2);  // a second account of the same customer
+UInt128 transferId = _client.GetTransactionId("inv-2026-0042");   // a short string
+```
+
+- A `Guid`, or a string that contains one, uses all 128 bits. Any other string must fit in 15 UTF-8 bytes. Nothing is hashed or cut off: a longer string throws.
+- `subType` is 0 to 65,535. It replaces the last 16 bits, so strings must then fit in 13 bytes, and two `Guid`s that differ only in those bits collide. Random (`Guid.NewGuid()`) values are safe in practice.
+
 ## Batching
 
 TigerBeetle performance depends heavily on batching. Prefer sending many accounts or transfers in a single call when your workflow allows it. For queue or NATS consumer workloads, consider collecting multiple messages before writing to TigerBeetle instead of writing one transfer at a time.
@@ -156,7 +176,7 @@ The upstream client can automatically batch concurrent requests from the shared 
 - TigerBeetle is not a general SQL database. Model data as accounts and transfers.
 - Keep `Ledger` and `Code` values consistent across services and environments.
 - Treat result handling as part of the domain logic. A partial batch failure should be handled deliberately.
-- The client retries indefinitely and does not impose per-request timeouts. Use cancellation and idempotent IDs for reliable submission flows.
+- The client retries indefinitely, has no per-request timeout, and its calls take no `CancellationToken`. If the cluster is down, a call waits until it is back. Use stable IDs so that repeating a request after a restart is safe.
 - Use one singleton client per TigerBeetle cluster. Multiple clients are only needed when a service talks to multiple clusters.
 
 ## Upstream Documentation

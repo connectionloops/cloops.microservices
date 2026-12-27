@@ -2,7 +2,7 @@
 
 `cloops.microservices` provides a cache service abstraction for strongly typed read-through caches. Cache services use .NET `HybridCache`, so every cache gets an in-process L1 cache and can use Redis as an L2 distributed cache when Redis is configured.
 
-The application defines what to cache and how to hydrate it. The framework handles service registration, lookup order, cache population, optional startup refresh, scheduled refresh, distributed refresh locking, and readiness reporting.
+The application defines what to cache and how to hydrate it. The framework handles service registration, lookup order, cache population, optional startup refresh, scheduled refresh, and distributed refresh locking.
 
 In practice, this gives service teams production-grade caching without repetitive plumbing:
 
@@ -35,6 +35,8 @@ Redis is configured from environment variables:
 If `REDIS_CONNECTION_STRING` is empty, cache services run in L1-only mode. If Redis is configured, the SDK registers `IDistributedCache` with StackExchange.Redis and `HybridCache` uses it as the secondary cache.
 
 Per-cache L2 opt-out is also available — see `EnableL2` in the [`[CacheConfig]` Attribute](#cacheconfig-attribute) section. The distributed L2 cache is only effectively used when **both** `EnableL2` is `true` (the default) AND `REDIS_CONNECTION_STRING` is set.
+
+When Redis fails, caches keep working. See [When Redis is down](#when-redis-is-down).
 
 ## Registering Cache Services
 
@@ -116,6 +118,29 @@ public class PatientConsumer
 
 For unit tests, depend on the cache-specific interface (for example, `IPatientCache`) and mock or fake that interface. Avoid constructing `BaseCacheService<TValue>` in consumer tests; that pulls in `HybridCache`, TTL configuration, optional Redis/NATS behavior, and hosted-service lifecycle concerns that belong in integration tests.
 
+## When Redis is down
+
+Redis is an accelerator, not a dependency. During an outage reads fall through to `HydrateSingleAsync`, so the source of truth must be able to take that load.
+
+The SDK applies fail-fast defaults so an outage does not slow every L1 miss. Any of them can be overridden in the connection string, except the backlog policy:
+
+| Setting | SDK default | StackExchange.Redis default |
+| --- | --- | --- |
+| Commands while disconnected | Fail at once | Queue until the timeout |
+| `syncTimeout` / `asyncTimeout` | 1000 ms | 5000 ms |
+| `connectTimeout` | 1000 ms | 5000 ms |
+| `abortConnect` | `false`: start without Redis and keep reconnecting | `true` |
+
+With a stopped Redis a miss costs about a millisecond on top of hydration. If Redis accepts connections but does not answer, commands take up to about 2 seconds each until the client notices and disconnects. L2 use resumes by itself when Redis returns.
+
+A bulk refresh notices writes that Redis did not accept. A scheduled refresh then counts as failed and is hydrated again with backoff, about 5 seconds later at first, so a short disconnect does not leave old values in Redis for a whole cycle. After 7 retries, about 10 minutes, it waits for the next cron occurrence, because the cause may be permanent, such as a full Redis. Failed writes are counted per pod, not per cache, so one cache with a key Redis always rejects also makes caches that refresh at the same time retry. Startup and explicit refreshes log the failure, or throw with `throwOnFail: true`, and are not retried. If large values time out during a refresh, raise `syncTimeout` in the connection string.
+
+If Redis is down when a pod starts, L1 still works, startup refreshes included. That pod cannot tell which older Redis entries were invalidated by tag, so it ignores all entries written to Redis before it started and hydrates those keys from the source. Until the first attempt to read that state ends, at most 4 seconds, reads miss L1 as well.
+
+If only a pod's first read of a tag fails, for example in a short Redis blip, the pod takes the moment it started as the time of the last invalidation. An entry invalidated by tag after that moment can then still be served by this pod, until its TTL ends.
+
+While Redis is unreachable, `SetAsync` still updates L1 and only logs the L2 failure, so Redis can serve the older value afterwards until its TTL ends or the next refresh. `RemoveAsync` throws, because the L2 copy is still there.
+
 ## `[CacheConfig]` Attribute
 
 `CacheConfigAttribute` is **required** on every cache service. It carries all cache-level configuration:
@@ -133,21 +158,25 @@ Cache name uniqueness is validated at startup; two cache services sharing a name
 
 ### Distributed refresh lock
 
-Bulk refresh (`HydrateAllAsync` invoked by `RefreshCron`, `RefreshOnStartup`, or an explicit `RefreshAllAsync`) is coordinated with a NATS-backed distributed lock so only one pod hydrates per refresh cycle. This coordination is **derived from `EnableL2`**:
+Bulk refresh (`HydrateAllAsync` invoked by `RefreshCron`, `RefreshOnStartup`, or an explicit `RefreshAllAsync`) is coordinated with a NATS-backed distributed lock so that normally one pod hydrates per refresh cycle. This coordination is **derived from `EnableL2`**:
 
-- `EnableL2 = true` (default): refresh updates shared distributed state in Redis, so only one pod should hydrate per cycle. The distributed lock is used. If NATS is not configured, the SDK logs a warning and proceeds without a lock.
+- `EnableL2 = true` (default): refresh updates shared distributed state in Redis, so only one pod should hydrate per cycle. The distributed lock is used, and each scheduled refresh records its cron occurrence in Redis so a pod whose clock runs late skips it. If NATS is not configured, the SDK logs a warning and proceeds without a lock.
 - `EnableL2 = false`: refresh updates per-pod L1 state only, so every pod must hydrate independently on every cron tick. The distributed lock is not used.
+
+This is best effort, not a guarantee. A cycle can be refreshed more than once when Redis cannot store the marker, when pod clocks differ by more than a minute, after a lock is lost ([`cloops.nats` below 2.1.0](./distributed-locks.md#older-versions) loses it after about 30 seconds), or through startup and explicit `RefreshAllAsync` calls, which ignore the marker. Refreshes are idempotent, so the cost is extra load.
+
+Without Redis, a cache with `EnableL2 = true` still takes the lock, so only the pod that wins it gets fresh values; the others wait for their `L1Ttl`. Use the L1-only constructor when you run without Redis.
 
 ### L1-only caches
 
-When a cache should never use the distributed L2 — for example a per-pod readiness probe, or a workload-local cache that you specifically don't want shared via Redis — use the L1-only constructor and the framework will skip Redis even if `REDIS_CONNECTION_STRING` is set, and every pod will refresh independently on every cron tick:
+When a cache should never use the distributed L2 — for example values that are cheap to load, or that differ per pod — use the L1-only constructor and the framework will skip Redis even if `REDIS_CONNECTION_STRING` is set, and every pod will refresh independently on every cron tick:
 
 ```csharp
 [CacheConfig(
-    name: "tigerbeetle-readiness",
+    name: "exchange-rates",
     l1Ttl: "00:05:00",
     RefreshCron = "0 */4 * * * *")]
-internal sealed class TigerBeetleReadinessCacheService : BaseCacheService<bool> { ... }
+public sealed class ExchangeRateCacheService : BaseCacheService<decimal> { ... }
 ```
 
 The two-argument constructor sets `EnableL2 = false` automatically. You can also use the three-argument constructor and set `EnableL2 = false` explicitly if you want to keep `l2Ttl` for documentation.
@@ -168,8 +197,8 @@ Each cache service must:
 | `GetAsync(key, CacheGetOptions, ct)`        | Same as above, but accepts per-call TTL overrides (`L1Ttl`, `L2Ttl`) when the key is populated on a cache miss. See [Per-call TTL overrides](#per-call-ttl-overrides) for when to use this instead of changing `[CacheConfig]`. |
 | `GetRequiredAsync(key, ct)`                 | Returns the value or throws `KeyNotFoundException` if the source reports it as absent. Use only when absence is an error.                                                                                                       |
 | `SetAsync(key, value, ct)`                  | Writes a value to L1 and L2. Useful when you want to overwrite / update a value forcefully.                                                                                                                                     |
-| `RemoveAsync(key, ct)`                      | Removes one value from L1 and L2.                                                                                                                                                                                               |
-| `RefreshAllAsync(retries, throwOnFail, ct)` | Bulk-hydrates from the source of truth under a NATS distributed lock. See _Startup and refresh flow_ below.                                                                                                                     |
+| `RemoveAsync(key, ct)`                      | Removes one value from this pod's L1 and from L2. Other pods keep their L1 copy until `L1Ttl`. Throws when Redis is unreachable. |
+| `RefreshAllAsync(retries, throwOnFail, ct)` | Bulk-hydrates from the source of truth under a NATS distributed lock, writing up to 16 entries at a time. An entry that cannot be written (for example a key containing `:`) is logged and the rest are still written; with `throwOnFail: true` it throws at the end. See _Startup and refresh flow_ below. |
 
 ### Nullability and "not found"
 
@@ -203,7 +232,7 @@ You can override `L1Ttl`, `L2Ttl`, or both. Any property left `null` falls back 
 **Prefer something else when**
 
 - **Every key** in the cache should be fresher → lower `l1Ttl` / `l2Ttl` on `[CacheConfig]`, or tighten `RefreshCron`, instead of passing options on every call.
-- **You know the source changed** (update, delete, webhook) → call `RemoveAsync(key, ct)` (or `SetAsync`) so all pods see the change promptly. Shorter TTL is a _probabilistic_ freshness bound, not invalidation.
+- **You know the source changed** (update, delete, webhook) → call `RemoveAsync(key, ct)` (or `SetAsync`). The calling pod and L2 change at once; other pods keep serving their L1 copy until `L1Ttl`. Shorter TTL is a _probabilistic_ freshness bound, not invalidation.
 - **The same key is read with conflicting TTLs** from different code paths → whichever population wins first sets TTL until expiry; the other path does not re-apply its options on a hit. Split caches, use explicit invalidation, or route volatile keys through a dedicated code path that always uses the stricter TTL.
 
 Example: shorten TTL only when the caller knows the entity is in a volatile state (often after a lightweight status read or message metadata):
@@ -274,16 +303,18 @@ Startup also does not eagerly warm L1 from L2. After a pod restart, L1 is repopu
 `RefreshOnStartup` is available for rare caches where a best-effort startup fill is useful — first deploys, Redis flush recovery, or small reference datasets that should be ready before traffic. When enabled:
 
 - The cache service must override `HydrateAllAsync` (validated at startup).
-- The cache service **blocks** its `StartAsync` until hydration completes (or returns early because another instance holds the refresh lock).
+- The cache service **blocks** its `StartAsync` until hydration completes (or returns early because another instance holds the refresh lock). If `HydrateAllAsync` throws, host startup fails.
 - The SDK waits up to 60 seconds for a configured NATS client to connect before attempting the distributed lock. If no NATS client is registered, refresh runs without a distributed lock and logs a warning.
 
 > **Warning — multi-pod deployments:** Every pod runs startup refresh during `StartAsync`. With L2 enabled and NATS configured, only one pod hydrates at a time (others skip when the distributed lock is held), but during a **rolling restart** pods that start sequentially can each acquire the lock in turn — potentially one `HydrateAllAsync` per pod. Without NATS, or with L1-only caches (`EnableL2 = false`), **every pod hydrates independently** on every startup. Be cautious enabling this for apps that run multiple replicas; prefer the default (`RefreshOnStartup = false`) and rely on L2 + on-demand L1 promotion unless you have a specific cold-start need.
 
-ASP.NET Core arranges `IHostedService` startup so that **all user-registered hosted services run before `GenericWebHostService` (Kestrel) binds to its port** (see [PR dotnet/aspnetcore#36122](https://github.com/dotnet/aspnetcore/pull/36122)). The practical consequence: while a cache is hydrating during `StartAsync`, Kestrel is not yet listening, so external probes get TCP "connection refused" and Kubernetes will not route traffic to the pod. The SDK does not perform an explicit cache-readiness check in `/readyz`; cache startup readiness happens out of the box through hosted-service startup ordering.
+ASP.NET Core arranges `IHostedService` startup so that **all user-registered hosted services run before `GenericWebHostService` (Kestrel) binds to its port** (see [PR dotnet/aspnetcore#36122](https://github.com/dotnet/aspnetcore/pull/36122)). The practical consequence: while a cache is hydrating during `StartAsync`, Kestrel is not yet listening, so external probes get TCP "connection refused" and Kubernetes will not route traffic to the pod. So `/readyz` needs no check for your caches. It does [check Redis](./rest.md#readiness), but a Redis failure only shows as `degraded` and never takes the pod out of rotation.
 
 Use explicit `RefreshAllAsync(retries: ..., throwOnFail: true, ...)` calls when an operation needs stronger guarantees and should fail loudly if the refresh cannot complete.
 
 Scheduled refresh requires both `HydrateAllAsync` and `RefreshCron`. If `RefreshCron` is configured without bulk hydration, startup fails with a configuration error.
+
+A scheduled refresh that fails, or whose values did not all reach Redis, is retried after about 5 seconds, then 10, 20 and so on up to about 5 minutes. The next cron occurrence is never skipped because of a retry delay.
 
 ```mermaid
 sequenceDiagram
@@ -317,7 +348,7 @@ sequenceDiagram
     end
 ```
 
-Distributed locks use the existing NATS JetStream lock support. If NATS is not configured, the cache service logs a warning and performs refresh without a distributed lock.
+Refreshes use the SDK's [distributed locks](./distributed-locks.md), so the `locks` bucket must exist. If NATS is not configured, the cache service logs a warning and performs refresh without a distributed lock.
 
 Two other lock failures are handled differently on purpose. Neither one fails host startup:
 
@@ -329,6 +360,18 @@ Two other lock failures are handled differently on purpose. Neither one fails ho
 Callers that pass `throwOnFail: true` still get the exception in both cases.
 
 > ⚠️ The refresh lock key is `cache-refresh.{CacheName}` — dot-separated, because it is a NATS KV key and **NATS KV keys may not contain `:`**. This is deliberately different from the Redis cache key below. See [Lock key rules](./distributed-locks.md#lock-key-rules).
+
+## Metrics
+
+Recorded on the `AppMetrics` meter, which the SDK already exports. The only tag is `cache`, the cache name.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `cache_requests_total` | Counter | `GetAsync` calls |
+| `cache_misses_total` | Counter | Reads that ran `HydrateSingleAsync`. Hit ratio = `1 - misses / requests`; L1 and L2 hits are not told apart |
+| `cache_refresh` (ms) | Histogram | Duration of a bulk refresh, hydration included |
+| `cache_refresh_entries` | Gauge | Entries returned by the last bulk refresh |
+| `cache_refresh_failures_total` | Counter | Refreshes that failed, could not reach the lock service, or left entries unwritten in L1 or Redis |
 
 ## Key Structure
 
@@ -370,7 +413,7 @@ The practical consequences for cloops caches:
 
 An earlier design called `RemoveByTagAsync` before writing the new values. This created a race window: between the tag invalidation and each subsequent `SetAsync`, reads for not-yet-rewritten keys fell through to `HydrateSingleAsync`. Under heavy read traffic this caused stampedes against the source of truth.
 
-The current implementation simply iterates and calls `SetAsync` for each refreshed key. Reads remain consistent throughout the refresh (they see either the old value or the new value, never a forced miss). The trade-off:
+The current implementation calls `SetAsync` for each refreshed key, up to 16 at a time. Reads remain consistent throughout the refresh (they see either the old value or the new value, never a forced miss). The trade-off:
 
 - **Entries that exist in both the old and new dataset:** overwritten in place. No race, no stampede.
 - **Entries that exist only in the _new_ dataset:** added by `SetAsync`. No race.
@@ -378,9 +421,28 @@ The current implementation simply iterates and calls `SetAsync` for each refresh
 
 For most read-through caches this is acceptable. If your domain absolutely cannot tolerate serving removed entries, use `RemoveAsync(key, ct)` explicitly when the upstream change event fires, or shorten `L2Ttl`. There is also a known [HybridCache local tag-invalidation caching limitation](https://github.com/dotnet/extensions/issues/7411) that would have caused the same staleness even with `RemoveByTagAsync`, so the simpler write-only path is the better default.
 
+### Changes during a bulk refresh
+
+`HydrateAllAsync` returns a snapshot that can be seconds old by the time it is written. If the same pod calls `SetAsync` or `RemoveAsync` for a key after the refresh started, the refresh does not write its older value for that key. If both happen at the same instant, the entry is dropped and the next read hydrates it.
+
+This is tracked per process. A change made on **another pod** during the refresh can still be overwritten by the snapshot, and stays wrong until the next refresh, change or TTL expiry. The same applies to a value that `GetAsync` hydrated during the refresh. If that is unacceptable, do not bulk refresh that cache.
+
+### L1 hit cost: seal and mark immutable types
+
+`HybridCache` protects callers from each other by storing mutable types in serialized form, so **every L1 hit deserializes a new copy**: about 39 µs for a typical object, against 0.06 µs for a shared instance. If callers never modify cached values, say so:
+
+```csharp
+using System.ComponentModel;
+
+[ImmutableObject(true)]
+public sealed record Patient(string Id, string Name);
+```
+
+Both parts are needed: `sealed` and the attribute. All callers then share one instance, so nothing in it may be modified, including nested lists. Collections such as `List<T>` and arrays cannot carry the attribute; wrap them in a sealed type that does. Strings and plain value types are already shared.
+
 ### L2 hit deserialization cost
 
-An L2 hit is **not** free. Each L2 hit deserializes the value (JSON by default) and copies bytes off the Redis socket. For large or deeply nested objects this dominates the cost, and is one of the practical reasons to keep `L1Ttl` non-trivial for hot keys — repeat reads of a hot key under L1 cost almost nothing.
+An L2 hit is **not** free. Each L2 hit deserializes the value (JSON by default) and copies bytes off the Redis socket. For large or deeply nested objects this dominates the cost, and is one of the practical reasons to keep `L1Ttl` non-trivial for hot keys — repeat reads of a hot key under L1 skip the network, and skip deserialization too when the type is [marked immutable](#l1-hit-cost-seal-and-mark-immutable-types).
 
 ### Type ownership
 

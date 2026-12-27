@@ -65,8 +65,8 @@ public class HealthService
 
 public class HealthStatus
 {
-    public string AppName { get; set; }
-    public string Status { get; set; }
+    public string AppName { get; set; } = "";
+    public string Status { get; set; } = "";
     public DateTimeOffset Timestamp { get; set; }
 }
 ```
@@ -85,7 +85,7 @@ Traditional services can be automatically registered with their interface in the
 - If such an interface exists, the service will be registered as `AddSingleton<Interface, ConcreteType>()`
 - If no matching interface is found, the concrete type will be registered directly
 
-**Note:** The interface name does not need to match the service name. Any interface starting with "I" in the same namespace that the service implements will be used for registration.
+**Note:** The interface name does not need to match the service name. `I{ClassName}` is preferred when the class implements several interfaces from its namespace.
 
 **Example:**
 
@@ -134,100 +134,34 @@ These are the services that are continuously doing something in the background (
 
 > **To register a class as a background service it has to belong to a namespace ending with `Services.Background` . e.g. `Cljps.Services.Background`**
 
-e.g. below code from Connection Loops Job Processing System deletes all the stale jobs
+For anything on a schedule, inherit from `CronBackgroundService`. See [Background jobs](./background-jobs.md).
 
 ```cs
-using Microsoft.Extensions.Hosting;
-using CLOOPS.microservices.Extensions;
 using CLOOPS.microservices;
 using CLOOPS.NATS;
-using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
-namespace cljps.scheduler.services.background
+namespace cljps.scheduler.services.background;
+
+/// <summary>Deletes finished jobs a day after they were last updated. One pod does the work.</summary>
+public sealed class JobCleanupService(IDB db, ICloopsNatsClient nats, ILogger<JobCleanupService> logger)
+    : CronBackgroundService("0 */10 * * * *", logger) // every 10 minutes
 {
-    /// <summary>
-    /// Background service that cleans up old CLJPS jobs based on retention policy
-    /// Implements FR-2D: Deletes jobs that have passed retention period (default 24h after being in executed state)
-    /// This service connects to the CLJPS database and removes old jobs in Done/Failed status
-    /// </summary>
-    public class CljpsJobCleanupService : BackgroundService
+    protected override async Task RunAsync(CancellationToken ct)
     {
-        private readonly AppSettings _config;
-        private readonly IDB _db;
+        await using var handle = await nats.AcquireDistributedLockAsync("cljps.cleanup", TimeSpan.FromMilliseconds(500), ct: ct);
+        if (handle is null) return; // another pod is cleaning up
 
-        public CljpsJobCleanupService(AppSettings config, IDB db)
-        {
-            _db = db;
-        }
-
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-        {
-            var cronExpression = Util.GetCronExpression(_config.CljpsJobCleanupConfig.CleanupCron);
-
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                try
-                {
-                    if (!await cronExpression.AwaitUntilNextOccurrenceAsync(_logger, _config.CljpsJobCleanupConfig.CleanupCron, "CljpsJobCleanupService", stoppingToken)) { continue; }
-
-                    if (!stoppingToken.IsCancellationRequested)
-                    {
-                        var handle = await _client.AcquireDistributedLockAsync("cljps.cleanup", TimeSpan.FromMilliseconds(500), ct: stoppingToken);
-                        if (handle is null) { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); continue; }
-                        await using (handle)
-                        {
-                            try { await CleanupOldJobsAsync(stoppingToken); }
-                            catch (Exception ex) { _logger.LogError(ex, "[CljpsJobCleanupService]::Error during cleanup"); }
-                        }
-                    }
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    _logger.LogInformation("[CljpsJobCleanupService]::Service shutting down");
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "[CljpsJobCleanupService]::Error executing cleanup loop");
-                    await Task.Delay(TimeSpan.FromMinutes(30), stoppingToken);
-                }
-            }
-        }
-
-        /// <summary>
-        /// Performs the actual cleanup of old CLJPS jobs
-        /// Deletes jobs that are in Done or Failed status and have passed the retention period
-        /// </summary>
-        /// <param name="stoppingToken">Cancellation token</param>
-        private async Task CleanupOldJobsAsync(CancellationToken stoppingToken)
-        {
-            var cutoffTime = DateTimeOffset.UtcNow.AddHours(-_config.CljpsJobCleanupConfig.RetentionHours);
-
-            var deleteQuery = @"
-                SET NOCOUNT ON;
-                DELETE FROM jobs2 WHERE jobStatus > 2 AND updated_at < @cutoffTime;
-                SELECT @@ROWCOUNT as DeletedCount;
-            ";
-            var deleteParams = DB.pars(("@cutoffTime", cutoffTime));
-            var dbResult = await _db.ExecuteReadAsync<DeleteResult>(deleteQuery, deleteParams, cancellationToken: stoppingToken).ToArrayAsync();
-            if (dbResult.Length > 0 && dbResult[0].DeletedCount > 0)
-            {
-                _logger.LogDebug("[CljpsJobCleanupService]::Successfully deleted {deletedCount} old CLJPS jobs. Retention cutoff: {cutoffTime}",
-                    dbResult[0].DeletedCount, cutoffTime);
-                _metrics.RecordCleanupJobsCount(dbResult[0].DeletedCount);
-            }
-            else
-            {
-                _metrics.RecordCleanupJobsCount(0);
-                _logger.LogDebug("[CljpsJobCleanupService]::No CLJPS jobs found for cleanup");
-            }
-        }
-
-        private class DeleteResult { public int DeletedCount { get; set; } }
+        var deleted = await db.ExecuteNonQueryAsync(
+            "DELETE FROM jobs WHERE status = @status AND updated_at < @cutoff",
+            DB.pars(("@status", "done"), ("@cutoff", DateTime.UtcNow.AddDays(-1))),
+            cancellationToken: ct);
+        logger.LogInformation("Deleted {Count} old jobs", deleted);
     }
 }
-
 ```
+
+> If your project pins `cloops.nats` below 2.1.0, the lock is lost after about 30 seconds. See [Older versions](./distributed-locks.md#older-versions).
 
 ### Http Services
 
@@ -253,47 +187,30 @@ each of these will create managed clients through `IHttpClientFactory`, and you 
 
 > **To register a class as a http service it has to belong to a namespace ending with `Services.Http` . e.g. `Cljps.Services.Http`**
 
-Example from CLJPS (Connection Loops Job Processing System):
+Example:
 
 ```cs
-using CLOOPS.NATS;
-using CLOOPS.NATS.Messages.CLJPS;
+using System.Net.Http.Json;
 using CLOOPS.microservices;
 using Microsoft.Extensions.Logging;
-using System.Text.Json.Nodes;
-using CljpsHttpMethod = CLOOPS.NATS.Messages.CLJPS.HttpMethod;
-using System.Diagnostics;
 
-namespace cljps.worker.services.http;
-public sealed class JobExecutionService : BaseHttpService
+namespace gk.weather.services.http;
+
+public sealed record Forecast(string City, double TemperatureC);
+
+public sealed class WeatherApiService(IHttpClientFactory httpClientFactory, ILogger<WeatherApiService> logger)
+    : BaseHttpService(httpClientFactory, logger)
 {
-    public JobExecutionService(IHttpClientFactory httpClientFactory, ILogger<JobExecutionService> logger)
-        : base(httpClientFactory, logger)
+    public async Task<Forecast?> GetForecastAsync(string city, CancellationToken ct)
     {
-    }
-
-    public async Task<bool> execute(RunnableJob job, CancellationToken ct)
-    {
-        HttpRequestMessage requestMessage = new HttpRequestMessage(Util.GetHttpMethod(job.JobHttpMethod), job.JobUrl);
-        if (payload is not null)
-        {
-            requestMessage.Content = new StringContent(payload.ToJsonString(), System.Text.Encoding.UTF8, "application/json");
-        }
-        var isSuccess = false;
-        var responseString = "";
-        var statusCode = 0;
-        HttpResponseMessage? responseMessage = null;
-        try
-        {
-            using var httpClient = CreateClient();
-            responseMessage = await httpClient.SendAsync(requestMessage, ct);
-            isSuccess = responseMessage.IsSuccessStatusCode;
-            statusCode = (int)responseMessage.StatusCode;
-        }
-        catch (Exception) { } // try-catch needed to handle network failures e.g. DNS resolution failure etc.
+        using var http = CreateClient();
+        http.Timeout = TimeSpan.FromSeconds(10);
+        return await http.GetFromJsonAsync<Forecast>($"https://api.example.com/forecast?city={Uri.EscapeDataString(city)}", ct);
     }
 }
 ```
+
+Without its own `Timeout`, a client gives up after 30 seconds. See [Timeouts](./api.calls.md#timeouts).
 
 ## Deciding which type of service you'd need
 

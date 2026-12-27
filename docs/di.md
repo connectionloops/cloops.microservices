@@ -14,7 +14,7 @@ let's assume your main namespace is `cloops.app1`
 - All background services should be in namespace `cloops.app1.services.background`
 - All lightweight REST endpoint classes should be in namespace `cloops.app1.rest`
 
-If you need further organization you need to add it before the namespace suffix part. e.g. `cloops.app1.BnR.services` or `cloops.app1.orders.controllers`. `cloops.microservices` matches against "ends with".
+If you need further organization you need to add it before the namespace suffix part. e.g. `cloops.app1.BnR.services` or `cloops.app1.orders.controllers`. `cloops.microservices` matches the last whole segments, ignoring case: `Acme.Services` matches, `Acme.WebServices` does not and logs a warning.
 
 ## Project Structure
 

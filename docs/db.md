@@ -1,880 +1,305 @@
 # Making SQL Database Calls
 
-Part of [Microsoft SQL Server](./mssql.md) in [Data Persistence](./data-persistence.md).
+Part of [SQL Server and PostgreSQL](./mssql.md) in [Data Persistence](./data-persistence.md).
 
-The `cloops.microservices` framework provides a `DB` class for executing SQL queries against SQL Server databases. The database operations support streaming results, parameterized queries, and flexible result mapping. It encourages writing raw sql queries for highest performance over using something like EntityFramework. It is highly performant and very lean.
+`IDB` runs raw SQL against SQL Server or PostgreSQL: streamed reads, writes, scalars, transactions and scripts, with rows mapped to your types. There is no ORM and no query translation, so the SQL you write must suit the database you use.
 
-For ledger-shaped workloads such as balances, credits, debits, money movement, transfers, pending transfers, and financial transaction histories, use [TigerBeetle](./tigerbeetle.md). TigerBeetle is supported separately through the upstream `TigerBeetle.Client`, which the SDK registers in dependency injection when configured.
+For balances, credits, debits and money movement, use [TigerBeetle](./tigerbeetle.md). For schema changes, use [Database Migrations](./migrations.md).
 
 ## Table of Contents
 
-- [Overview](#overview)
-- [Getting Started](#getting-started)
-- [Basic Query Execution](#basic-query-execution)
-- [Parameterized Queries](#parameterized-queries)
-- [Streaming Results](#streaming-results)
-- [Result Type Mapping](#result-type-mapping)
-  - [Strongly Typed Objects](#strongly-typed-objects)
-  - [String Results](#string-results)
-  - [JsonObject Results](#jsonobject-results)
-  - [Atomic Types](#atomic-types)
-- [Write Operations](#write-operations)
-    - [ExecuteNonQueryAsync - INSERT/UPDATE/DELETE](#executenonqueryasync---insertupdatedelete)
-    - [ExecuteScalarAsync - Single Value Queries](#executescalarasync---single-value-queries)
+- [Connecting](#connecting)
+- [Reading rows](#reading-rows)
+- [Parameters](#parameters)
+- [Result mapping](#result-mapping)
+- [Writing](#writing)
+- [Single values](#single-values)
 - [Transactions](#transactions)
-    - [Basic Transaction Usage](#basic-transaction-usage)
-    - [Transaction Methods](#transaction-methods)
-    - [Transaction Best Practices](#transaction-best-practices)
-- [Advanced Features](#advanced-features)
-  - [SQL Scripts with GO Statements](#sql-scripts-with-go-statements)
-  - [Info Message Callbacks](#info-message-callbacks)
-  - [Command Timeout](#command-timeout)
-  - [Cancellation Support](#cancellation-support)
-- [Helper Methods](#helper-methods)
-- [Best Practices](#best-practices)
+- [Scripts](#scripts)
+- [Messages, timeouts and cancellation](#messages-timeouts-and-cancellation)
+- [Database differences](#database-differences)
+- [Best practices](#best-practices)
 
-## Overview
+## Connecting
 
-`cloops.microservices` currently supports these database patterns:
-
-- **SQL Server through `IDB`**: Best for relational application data, flexible queries, reporting, joins, migrations, and general persistence.
-- **TigerBeetle through `TigerBeetle.Client`**: Best for financial ledger workflows, account balances, double-entry transfers, idempotent money movement, and audit-friendly transaction histories.
-
-This page focuses on SQL Server operations through `IDB`.
-
-For schema changes, see [Database Migrations](./migrations.md). The SDK can run DbUp migrations from a `migrations` folder copied next to the app binary.
-
-The `DB` class provides asynchronous database operations with the following key features:
-
-- **Streaming results**: Process rows one at a time without loading everything into memory
-- **Write operations**: Execute INSERT, UPDATE, DELETE with row count feedback
-- **Scalar queries**: Efficiently retrieve single values (COUNT, MAX, etc.)
-- **Transactions**: Atomic multi-step operations with commit/rollback
-- **Type mapping**: Automatically maps SQL results to C# objects
-- **Parameterized queries**: Safe parameter binding to prevent SQL injection
-- **Flexible return types**: Support for strongly typed objects, strings, JsonObject, and atomic types
-- **SQL script execution**: Execute multi-batch SQL scripts with `GO` separators
-
-## Getting Started
-
-The `DB` class is typically injected into your services through dependency injection. It requires a SQL Server connection string.
+Set `CNSTR` and inject `IDB`. Without `CNSTR`, `IDB` is not registered.
 
 ```csharp
-// DB is typically injected via dependency injection
-// In your service constructor:
-public class MyService
+public class UserService(IDB db)
 {
-    private readonly IDB _db;
-
-    public MyService(IDB db)
-    {
-        _db = db;
-    }
+    public Task<int> CountAsync(CancellationToken ct) =>
+        db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM users", cancellationToken: ct);
 }
 ```
 
-## Basic Query Execution
+The connection string selects the database:
 
-The simplest way to execute a query is using `ExecuteReadAsync`. This method returns an `IAsyncEnumerable<T>`, which allows you to process results as they arrive.
+| `CNSTR` | Database |
+| --- | --- |
+| `postgres://user:password@host:5432/db?sslmode=require` (or `postgresql://`) | PostgreSQL |
+| `Host=...;Database=...;Username=...;Password=...` (any `Host`, `Port` or `Username` key) | PostgreSQL |
+| Anything else, e.g. `Server=...;Database=...;User Id=...;Password=...` | SQL Server |
 
-### Simple SELECT Query
+`Server=...;User Id=...` on its own is valid for both drivers and means SQL Server; write `Host=` for PostgreSQL. In a URI, percent-encode special characters in the user name and password. An invalid connection string throws at startup; the message does not repeat it, because it may contain the password.
+
+## Reading rows
+
+`ExecuteReadAsync<T>` returns an `IAsyncEnumerable<T>` that streams rows as they arrive:
 
 ```csharp
-string query = @"
-    SELECT
-        jobId,
-        jobHttpMethod,
-        jobUrl,
-        jobPayload
-    FROM jobs2 WITH (NOLOCK)
-    WHERE jobStatus = @scheduled
-";
+const string query = "SELECT id, email, created_at FROM users WHERE status = @status";
 
-var parameters = new SqlParameter[] {
-    new SqlParameter("@scheduled", JobStatus.Scheduled)
-};
-
-await foreach (var job in _db.ExecuteReadAsync<Job>(query, parameters, cancellationToken: stoppingToken))
+await foreach (var user in _db.ExecuteReadAsync<User>(query, DB.pars(("@status", "active")), cancellationToken: ct))
 {
-    // Process each job as it arrives
-    await ProcessJob(job);
+    await ProcessAsync(user, ct);
 }
 ```
 
-## Parameterized Queries
+Leaving the loop early, or taking only the first row, cancels the rest of the query on the server if it is a single `SELECT` that does not write. Anything else, such as `UPDATE ... OUTPUT`, a stored procedure or a batch of several statements, runs to completion, and its remaining rows are read and discarded. If it fails or times out after the first row, the error is raised when you leave the loop; it then replaces any exception thrown inside the loop. The same goes for every query inside a transaction, where a cancel could abort the transaction. Limit those with `TOP` or `LIMIT`.
 
-Always use parameterized queries to prevent SQL injection attacks. Parameters are passed as an array of `SqlParameter` objects.
+A function that writes looks like a plain read. If you call one from a `SELECT` and stop early, its writes can be rolled back, so read all the rows or run it in a transaction.
 
-### Using SqlParameter Array
-
-```csharp
-string query = @"
-    UPDATE jobs2
-    SET jobStatus = GREATEST(@status, jobStatus),
-        updated_at = SYSDATETIMEOFFSET()
-    WHERE jobId IN (@jobId1, @jobId2, @jobId3)
-";
-
-var parameters = new SqlParameter[]
-{
-    new SqlParameter("@status", status),
-    new SqlParameter("@jobId1", jobIds[0]),
-    new SqlParameter("@jobId2", jobIds[1]),
-    new SqlParameter("@jobId3", jobIds[2])
-};
-
-await _db.ExecuteReadAsync<string>(query, parameters, cancellationToken: cancellationToken)
-    .ToArrayAsync();
-```
-
-### Using the `pars` Helper Method
-
-For convenience, you can use the static `DB.pars()` helper method to create parameters from tuples:
+To load everything, use `ToListAsync` or `ToArrayAsync`. To work in batches while still streaming, use `Chunk`:
 
 ```csharp
-string query = @"
-    SELECT * FROM users
-    WHERE email = @email AND status = @status
-";
-
-var parameters = DB.pars(
-    ("@email", userEmail),
-    ("@status", "active")
-);
-
-await foreach (var user in _db.ExecuteReadAsync<User>(query, parameters))
+await foreach (var batch in _db.ExecuteReadAsync<User>("SELECT * FROM users", cancellationToken: ct).Chunk(100))
 {
-    // Process user
+    await ProcessBatchAsync(batch, ct);
 }
 ```
 
-### Dynamic Parameter Lists
+Only the first result set is returned. Later ones are still read, so an error in any statement is raised.
 
-For dynamic lists (like IN clauses), you can build the query string dynamically while still using parameters for values:
+## Parameters
+
+Always pass values as parameters. `DB.pars` builds them from tuples and works on both databases:
 
 ```csharp
-var query = $@"
-    UPDATE jobs2
-    SET jobStatus = GREATEST(@status, jobStatus),
-        updated_at = SYSDATETIMEOFFSET()
-    WHERE jobId IN ({string.Join(",", jobIds.Select(id => $"'{id}'"))})
-";
-
-var parameters = new SqlParameter[] {
-    new SqlParameter("@status", status)
-};
-
-await _db.ExecuteReadAsync<string>(query, parameters, cancellationToken: cancellationToken)
-    .ToArrayAsync();
+var parameters = DB.pars(("@email", email), ("@since", since), ("@manager", null));
 ```
 
-## Streaming Results
+- `null` becomes `NULL`.
+- The same array can be used again, for example in a retry, but not by two queries at once.
+- You can also pass your own `SqlParameter[]`, or `NpgsqlParameter[]` on PostgreSQL.
 
-One of the key features of `ExecuteReadAsync` is that it streams results row-by-row. This means you can process large result sets without loading everything into memory at once.
+### Lists
 
-### Processing Results One at a Time
+Never build an `IN (...)` list by joining values into the SQL: that is open to SQL injection, and compiles a new query plan for every list. Send the list as one parameter.
+
+SQL Server, as JSON:
 
 ```csharp
-string query = @"
-    SELECT jobId, jobUrl, jobPayload
-    FROM jobs2 WITH (NOLOCK)
-    WHERE expectedExecutionAt <= SYSDATETIMEOFFSET()
-";
+const string query = """
+    UPDATE jobs SET status = @status
+    WHERE id IN (SELECT id FROM OPENJSON(@ids) WITH (id UNIQUEIDENTIFIER '$'))
+    """;
 
-var parameters = new SqlParameter[] {
-    new SqlParameter("@scheduled", JobStatus.Scheduled)
-};
+await _db.ExecuteNonQueryAsync(query, DB.pars(("@status", 2), ("@ids", JsonSerializer.Serialize(ids))), cancellationToken: ct);
+```
 
-// Process each row as it arrives from the database
-await foreach (var job in _db.ExecuteReadAsync<RunnableJob>(
-    query,
-    parameters,
-    cancellationToken: stoppingToken))
+PostgreSQL, as an array:
+
+```csharp
+await _db.ExecuteNonQueryAsync(
+    "UPDATE jobs SET status = @status WHERE id = ANY(@ids)",
+    DB.pars(("@status", 2), ("@ids", ids)), cancellationToken: ct);
+```
+
+### SQL Server details
+
+- **`DateTime` is sent as `datetime2(7)`.** Legacy `datetime` only has 3.33 ms resolution and would corrupt values and shift `WHERE` boundaries. Against a legacy `datetime` *column*, compare a range rather than testing equality, because the column cannot hold most millisecond values:
+
+  ```csharp
+  const string query = "SELECT * FROM settlements WHERE credit_dt >= @from AND credit_dt < @to";
+  var parameters = DB.pars(("@from", at), ("@to", at.AddMilliseconds(4)));
+  ```
+
+- **Strings are sent as `nvarchar(4000)`, or `nvarchar(max)` if longer**, so different lengths share one query plan. If you change `Value` or `SqlDbType` on a parameter afterwards, set `Size` too, or a longer value is cut off silently. To seek an index on a `varchar` column, set the type yourself:
+
+  ```csharp
+  var parameters = DB.pars(("@code", code));
+  parameters[0].SqlDbType = SqlDbType.VarChar;
+  parameters[0].Size = 20;
+  ```
+
+- **A `null` for a `varbinary` column needs a type**, because an untyped `NULL` is sent as `nvarchar`. This form works on both databases:
+
+  ```csharp
+  var parameters = DB.pars(("@photo", (object?)photo ?? SqlBinary.Null));
+  ```
+
+### PostgreSQL details
+
+- **Dates are UTC.** `DateTimeOffset`, and `DateTime` of kind `Utc` or `Local`, are sent as an instant (`timestamptz`); kind `Unspecified` is sent as a plain `timestamp`. The session time zone is set to UTC, so converting between the two is predictable. Override it with `Timezone=` in the connection string.
+- **Text is sent as `text`.** Cast it where the column is another type: `@data::jsonb`, `@id::uuid`.
+- **An optional filter needs a cast**, because PostgreSQL cannot infer a type from `IS NULL`: `WHERE (@status::int IS NULL OR status = @status::int)`.
+
+## Result mapping
+
+### Objects
+
+Columns are matched to writable public properties, ignoring case. If no column has the property's exact name, underscores are ignored too, so `created_at` fills `CreatedAt`. Columns without a property are skipped. The type needs a parameterless constructor.
+
+```csharp
+public class User
 {
-    // Process immediately - don't wait for all rows
-    await ExecuteJob(job);
+    public Guid Id { get; set; }
+    public string Email { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public UserStatus? Status { get; set; }     // enums map from numbers or names
+    public byte[]? Photo { get; set; }
+    public List<string> Tags { get; set; } = []; // parsed from a JSON column
+}
+
+public enum UserStatus { Active = 1, Blocked = 2 }
+```
+
+- `NULL` sets a property to its type's default, so make it nullable if the difference matters.
+- `DateTime` and `DateTimeOffset` convert to each other in UTC: a time without an offset is taken as UTC, and a `DateTimeOffset` column read into a `DateTime` is converted to UTC.
+- A value with a fraction does not fit an integer property and throws.
+- Lists, arrays, `JsonObject` and your own classes are parsed from JSON text. `NULL` becomes an empty list or object, or `null` for `JsonObject`.
+
+The mapping is compiled once per type and set of columns, then reused.
+
+### Single values
+
+Use the type itself when each row is one value: numbers, `bool`, `string`, `char`, `Guid`, enums, `byte[]`, date and time types, and their nullable forms. For `string`, `NULL` arrives as an empty string.
+
+```csharp
+List<Guid> ids = await _db.ExecuteReadAsync<Guid>("SELECT id FROM users", cancellationToken: ct).ToListAsync(ct);
+```
+
+### JsonObject
+
+For results without a fixed shape. Text columns holding a JSON object or array are parsed, and `NULL` becomes a JSON `null`.
+
+```csharp
+await foreach (var row in _db.ExecuteReadAsync<JsonObject>("SELECT * FROM users", cancellationToken: ct))
+{
+    var email = row["email"]?.GetValue<string>();
 }
 ```
 
-### Collecting All Results
+## Writing
 
-If you need all results at once, you can use `ToArrayAsync()`:
+`ExecuteNonQueryAsync` returns the number of affected rows:
 
 ```csharp
-var allJobs = await _db.ExecuteReadAsync<Job>(query, parameters)
-    .ToArrayAsync();
+int updated = await _db.ExecuteNonQueryAsync(
+    "UPDATE users SET email = @email WHERE id = @id",
+    DB.pars(("@id", id), ("@email", email)),
+    cancellationToken: ct);
 
-// Now allJobs is an array of all results
-foreach (var job in allJobs)
+if (updated == 0)
 {
-    // Process job
+    throw new KeyNotFoundException($"User {id} not found");
 }
 ```
 
-### Batch Processing
+## Single values
 
-You can also process results in batches:
-
-```csharp
-const int batchSize = 100;
-var batch = new List<Job>();
-
-await foreach (var job in _db.ExecuteReadAsync<Job>(query, parameters))
-{
-    batch.Add(job);
-
-    if (batch.Count >= batchSize)
-    {
-        await ProcessBatch(batch);
-        batch.Clear();
-    }
-}
-
-// Process remaining items
-if (batch.Count > 0)
-{
-    await ProcessBatch(batch);
-}
-```
-
-## Result Type Mapping
-
-The `ExecuteReadAsync<T>` method supports multiple return types. The framework automatically maps SQL columns to your object properties.
-
-### Strongly Typed Objects
-
-The most common use case is mapping to strongly typed C# objects. Column names are matched to property names (case-insensitive).
+`ExecuteScalarAsync<T>` returns the first column of the first row, converted to `T`; a fraction is rounded if `T` is an integer. When there is no row or the value is `NULL` it returns `default`, so ask for a nullable type to tell that apart from zero:
 
 ```csharp
-public class RunnableJob
-{
-    public string JobId { get; set; }
-    public string JobHttpMethod { get; set; }
-    public string JobUrl { get; set; }
-    public string JobPayload { get; set; }
-    public int MaxRetries { get; set; }
-    public int RetryCooloffMs { get; set; }
-}
+int active = await _db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM users WHERE status = 1", cancellationToken: ct);
 
-string query = @"
-    SELECT
-        jobId,
-        jobHttpMethod,
-        jobUrl,
-        jobPayload,
-        maxRetries,
-        retryCooloffMs,
-        failureCallbackHttpMethod,
-        failureCallbackUrl,
-        failureCallbackPayload
-    FROM jobs2 WITH (NOLOCK)
-    WHERE expectedExecutionAt <= SYSDATETIMEOFFSET()
-        AND jobStatus = @scheduled
-";
-
-var parameters = new SqlParameter[] {
-    new SqlParameter("@scheduled", JobStatus.Scheduled)
-};
-
-return _db.ExecuteReadAsync<RunnableJob>(query, parameters, cancellationToken: stoppingToken);
+decimal? highest = await _db.ExecuteScalarAsync<decimal?>("SELECT MAX(amount) FROM orders", cancellationToken: ct);
 ```
 
-**Note**: Property names are matched case-insensitively to column names, so `JobId` matches `jobId`, `JOBID`, etc.
-
-### String Results
-
-For simple queries that return a single string value per row:
+To get a generated key, return it from the insert:
 
 ```csharp
-string query = "SELECT name FROM users WHERE id = @id";
-var parameters = new SqlParameter[] { new SqlParameter("@id", userId) };
+// SQL Server
+long orderId = await _db.ExecuteScalarAsync<long>(
+    "INSERT INTO orders (amount) OUTPUT INSERTED.id VALUES (@amount)", DB.pars(("@amount", 99.99m)), cancellationToken: ct);
 
-await foreach (var name in _db.ExecuteReadAsync<string>(query, parameters))
-{
-    Console.WriteLine(name);
-}
+// PostgreSQL
+long pgOrderId = await _db.ExecuteScalarAsync<long>(
+    "INSERT INTO orders (amount) VALUES (@amount) RETURNING id", DB.pars(("@amount", 99.99m)), cancellationToken: ct);
 ```
-
-### JsonObject Results
-
-For dynamic or schema-less queries, you can use `JsonObject`:
-
-```csharp
-string query = @"
-    SELECT * FROM users
-    WHERE department = @dept
-";
-
-var parameters = new SqlParameter[] {
-    new SqlParameter("@dept", "Engineering")
-};
-
-await foreach (var user in _db.ExecuteReadAsync<JsonObject>(query, parameters))
-{
-    // Access properties dynamically
-    var name = user["name"]?.ToString();
-    var email = user["email"]?.ToString();
-
-    // JSON columns are automatically parsed
-    var metadata = user["metadata"]; // Already a JsonNode if column was JSON
-}
-```
-
-### Atomic Types
-
-You can also return atomic types (int, bool, DateTime, etc.):
-
-```csharp
-// Get count
-string query = "SELECT COUNT(*) FROM jobs WHERE status = @status";
-var parameters = new SqlParameter[] { new SqlParameter("@status", "active") };
-
-await foreach (var count in _db.ExecuteReadAsync<int>(query, parameters))
-{
-    Console.WriteLine($"Total jobs: {count}");
-}
-```
-
-Supported atomic types include:
-
-- Numeric: `int`, `long`, `float`, `double`, `decimal`, `byte`, `short`, etc.
-- Boolean: `bool`
-- Date/Time: `DateTime`, `DateTimeOffset`, `TimeSpan`
-- Other: `string`, `char`, `Guid`
-- All nullable versions of the above
-
-## Write Operations
-
-### ExecuteNonQueryAsync - INSERT/UPDATE/DELETE
-
-For INSERT, UPDATE, and DELETE operations that don't return result sets, use `ExecuteNonQueryAsync`. This method returns the number of affected rows, providing clear feedback and better performance than using `ExecuteReadAsync` for write operations.
-
-#### Insert Example
-
-```csharp
-const string query = @"
-    INSERT INTO templates (templateId, productId, name, content, createdAt)
-    VALUES (@templateId, @productId, @name, @content, SYSDATETIMEOFFSET())
-";
-
-var parameters = DB.pars(
-    ("@templateId", Guid.NewGuid()),
-    ("@productId", product.ProductId),
-    ("@name", template.Name),
-    ("@content", template.Content)
-);
-
-int rowsAffected = await _db.ExecuteNonQueryAsync(query, parameters, cancellationToken: ct);
-
-if (rowsAffected > 0)
-{
-    _logger.LogInformation("Template created successfully");
-}
-else
-{
-    _logger.LogWarning("Template was not created");
-}
-```
-
-#### Update Example
-
-```csharp
-const string query = @"
-    UPDATE jobs2
-    SET jobStatus = @status,
-        updated_at = SYSDATETIMEOFFSET()
-    WHERE jobId = @jobId
-";
-
-var parameters = DB.pars(
-    ("@jobId", jobId),
-    ("@status", JobStatus.Completed)
-);
-
-int rowsAffected = await _db.ExecuteNonQueryAsync(query, parameters, cancellationToken: ct);
-
-if (rowsAffected == 0)
-{
-    throw new NotFoundException($"Job {jobId} not found");
-}
-```
-
-#### Delete Example
-
-```csharp
-const string query = @"
-    DELETE FROM sessions
-    WHERE sessionId = @sessionId
-        AND createdAt < DATEADD(day, -30, GETDATE())
-";
-
-var parameters = DB.pars(("@sessionId", sessionId));
-
-int rowsAffected = await _db.ExecuteNonQueryAsync(query, parameters, cancellationToken: ct);
-
-_logger.LogInformation("Deleted {Count} expired sessions", rowsAffected);
-```
-
-**Benefits:**
-- ✅ Clear semantic separation between read and write operations
-- ✅ Returns meaningful row count for verification
-- ✅ No need for async enumeration workaround
-- ✅ Better performance (no unnecessary reader initialization)
-- ✅ Supports optional info message callbacks and custom timeouts
-
-### ExecuteScalarAsync - Single Value Queries
-
-For queries that return a single value (like COUNT, MAX, SUM, SCOPE_IDENTITY, etc.), use `ExecuteScalarAsync<T>`. This is more efficient and cleaner than `ExecuteReadAsync` for scalar operations.
-
-#### Count Example
-
-```csharp
-const string query = "SELECT COUNT(*) FROM users WHERE status = @status";
-var parameters = DB.pars(("@status", "active"));
-
-int activeUserCount = await _db.ExecuteScalarAsync<int>(query, parameters, cancellationToken: ct);
-Console.WriteLine($"Active users: {activeUserCount}");
-```
-
-#### Get New ID After Insert
-
-```csharp
-const string query = @"
-    INSERT INTO orders (customerId, amount, orderDate)
-    VALUES (@customerId, @amount, GETDATE());
-    
-    SELECT CAST(SCOPE_IDENTITY() AS BIGINT);
-";
-
-var parameters = DB.pars(
-    ("@customerId", customerId),
-    ("@amount", 99.99m)
-);
-
-long? newOrderId = await _db.ExecuteScalarAsync<long>(query, parameters, cancellationToken: ct);
-
-if (newOrderId.HasValue)
-{
-    _logger.LogInformation("Order created with ID: {OrderId}", newOrderId);
-}
-```
-
-#### Aggregate Functions
-
-```csharp
-// Get maximum salary
-const string maxQuery = "SELECT MAX(salary) FROM employees WHERE department = @dept";
-var maxParams = DB.pars(("@dept", "Engineering"));
-decimal? maxSalary = await _db.ExecuteScalarAsync<decimal>(maxQuery, maxParams, cancellationToken: ct);
-
-// Get average
-const string avgQuery = "SELECT AVG(salary) FROM employees WHERE department = @dept";
-var avgParams = DB.pars(("@dept", "Engineering"));
-decimal? avgSalary = await _db.ExecuteScalarAsync<decimal>(avgQuery, avgParams, cancellationToken: ct);
-```
-
-#### Existence Check
-
-```csharp
-const string query = @"
-    SELECT CAST(CASE 
-        WHEN EXISTS(SELECT 1 FROM users WHERE email = @email) 
-        THEN 1 
-        ELSE 0 
-    END AS BIT)
-";
-
-var parameters = DB.pars(("@email", userEmail));
-bool userExists = await _db.ExecuteScalarAsync<bool>(query, parameters, cancellationToken: ct);
-
-if (userExists)
-{
-    throw new InvalidOperationException("User already exists");
-}
-```
-
-**Benefits:**
-- ✅ Efficient for single value queries
-- ✅ Cleaner code than ExecuteReadAsync for scalar operations
-- ✅ Automatic type conversion with support for nullable types
-- ✅ Returns default(T) if query returns NULL
 
 ## Transactions
 
-For atomic multi-step operations where all changes must succeed or fail together, use `RunInTransaction<T>`. It creates and disposes the transaction, commits when the action succeeds, and rolls back when the action throws.
-
-### Automatic Transaction Management
+`RunInTransaction` commits when the action returns and rolls back when it throws, then rethrows the original exception:
 
 ```csharp
-var createdTemplateId = await _db.RunInTransaction(async transaction =>
+long orderId = await _db.RunInTransaction(async transaction =>
 {
-    // Insert template
-    const string insertQuery = @"
-        INSERT INTO templates (templateId, productId, name, content)
-        VALUES (@templateId, @productId, @name, @content)
-    ";
-    
-    var insertParams = DB.pars(
-        ("@templateId", templateId),
-        ("@productId", product.ProductId),
-        ("@name", template.Name),
-        ("@content", template.Content)
-    );
-    
-    int rowsInserted = await transaction.ExecuteNonQueryAsync(insertQuery, insertParams, cancellationToken: ct);
-    
-    if (rowsInserted == 0)
-        throw new InvalidOperationException("Failed to insert template");
-    
-    // Insert related mappings
-    foreach (var mapping in template.Mappings)
-    {
-        const string mappingQuery = @"
-            INSERT INTO template_mappings (templateId, fragmentId, position)
-            VALUES (@templateId, @fragmentId, @position)
-        ";
-        
-        var mappingParams = DB.pars(
-            ("@templateId", templateId),
-            ("@fragmentId", mapping.FragmentId),
-            ("@position", mapping.Position)
-        );
-        
-        await transaction.ExecuteNonQueryAsync(mappingQuery, mappingParams, cancellationToken: ct);
-    }
+    var newId = await transaction.ExecuteScalarAsync<long>(
+        "INSERT INTO orders (amount) OUTPUT INSERTED.id VALUES (@amount)",
+        DB.pars(("@amount", 99.99m)), cancellationToken: ct);
 
-    return templateId;
+    await transaction.ExecuteNonQueryAsync(
+        "INSERT INTO order_events (order_id, name) VALUES (@orderId, 'created')",
+        DB.pars(("@orderId", newId)), cancellationToken: ct);
+
+    return newId;
 }, ct);
 ```
 
-The value returned by the action becomes the result of `RunInTransaction<T>`. Any exception from the action or commit is rethrown after rollback.
+If you catch a failed statement inside the action and carry on, SQL Server usually keeps the transaction, but PostgreSQL has aborted all of it and the commit throws. To recover from an expected failure on PostgreSQL, set a `SAVEPOINT` first and `ROLLBACK TO SAVEPOINT` after it.
 
-### Manual Transaction Management
+Use `transaction`, not `_db`, inside the action: `_db` opens another connection that is not part of the transaction.
 
-Use `BeginTransactionAsync` when you need direct control over commit and rollback:
+For manual control, use `BeginTransactionAsync`. Disposing without a commit rolls back:
 
 ```csharp
 await using var transaction = await _db.BeginTransactionAsync(ct);
-try
-{
-    await transaction.ExecuteNonQueryAsync(query, parameters, cancellationToken: ct);
-    await transaction.CommitAsync(ct);
-}
-catch
-{
-    await transaction.RollbackAsync(ct);
-    throw;
-}
+await transaction.ExecuteNonQueryAsync("DELETE FROM sessions", cancellationToken: ct);
+await transaction.CommitAsync(ct);
 ```
 
-### Transaction Methods
+Keep transactions short, and do not call other services inside one. On SQL Server, begin, commit and rollback each block a thread for one round trip, because SqlClient has no asynchronous version of them.
 
-The `IDB` interface provides:
+## Scripts
 
-- **`RunInTransaction<T>()`** - Execute an action in a transaction with automatic commit, rollback, and disposal
-- **`BeginTransactionAsync()`** - Create a transaction for manual lifecycle management
-
-The `IDBTransaction` interface provides the following methods:
-
-- **`ExecuteNonQueryAsync()`** - Execute INSERT, UPDATE, DELETE operations within the transaction
-- **`ExecuteReadAsync<T>()`** - Execute SELECT queries and stream results within the transaction
-- **`CommitAsync()`** - Commit all changes made in the transaction
-- **`RollbackAsync()`** - Rollback all changes made in the transaction
-- **`DisposeAsync()`** - Cleanup resources (called automatically with `await using`)
-
-### Transaction Best Practices
-
-1. **Prefer `RunInTransaction<T>`** when standard commit-on-success and rollback-on-failure behavior is sufficient.
-
-2. **Always use `await using` for manually managed transactions** to ensure cleanup:
-   ```csharp
-   await using var transaction = await _db.BeginTransactionAsync(ct);
-   ```
-
-3. **Keep transactions as short as possible** to minimize database locking.
-
-4. **Wrap manually managed transaction code in try-catch** and rollback on error:
-   ```csharp
-   await using var transaction = await _db.BeginTransactionAsync(ct);
-   try
-   {
-       // ... operations ...
-       await transaction.CommitAsync(ct);
-   }
-   catch
-   {
-       await transaction.RollbackAsync(ct);
-       throw;
-   }
-   ```
-
-5. **Use transactions only when atomicity is required**.
-
-## Advanced Features
-
-### SQL Scripts with GO Statements
-
-For executing multi-batch SQL scripts (like migration scripts), use `ExecuteSQLScriptWithGo`:
+`ExecuteSQLScriptWithGo` splits a script on lines that contain only `GO` and runs the batches in order on one connection, so temporary tables and `SET` options carry over. It works on both databases. The result holds the rows of each batch's first result set, as strings.
 
 ```csharp
-string sqlScript = @"
-    CREATE TABLE IF NOT EXISTS users (
-        id INT PRIMARY KEY,
-        name NVARCHAR(100)
-    );
+const string script = """
+    CREATE TABLE #totals (name NVARCHAR(100), total INT);
     GO
-
-    CREATE INDEX idx_name ON users(name);
+    INSERT INTO #totals SELECT name, COUNT(*) FROM users GROUP BY name;
     GO
+    SELECT COUNT(*) FROM #totals;
+    """;
 
-    INSERT INTO users VALUES (1, 'John');
-";
-
-var results = await _db.ExecuteSQLScriptWithGo(
-    sqlScript,
-    infoMessageCallback: msg => Console.WriteLine($"SQL: {msg}"),
-    timeout: 600,
-    cancellationToken: cancellationToken
-);
-
-// results contains string outputs from each batch
+List<string> results = await _db.ExecuteSQLScriptWithGo(script, timeout: 600, cancellationToken: ct);
 ```
 
-**Note**: The method automatically splits the script on `GO` statements (case-insensitive) and executes each batch separately.
+For schema changes, use [migrations](./migrations.md).
 
-### Info Message Callbacks
-
-You can capture informational messages from SQL Server:
+## Messages, timeouts and cancellation
 
 ```csharp
-string query = "PRINT 'Processing started'; SELECT * FROM jobs";
-
-await foreach (var job in _db.ExecuteReadAsync<Job>(
-    query,
-    parameters: null,
-    infoMessageCallback: msg => Console.WriteLine($"SQL Info: {msg}")))
-{
-    // Process jobs
-}
+await _db.ExecuteNonQueryAsync(
+    "EXEC rebuild_reports",
+    infoMessageCallback: message => _logger.LogInformation("{Message}", message), // PRINT, or RAISE NOTICE on PostgreSQL
+    timeout: 300, // seconds; the default is 30
+    cancellationToken: ct);
 ```
 
-### Command Timeout
+A timeout asks the server to stop. If the statement finishes before that request arrives, PostgreSQL returns its result as a success; a timeout that is raised means the statement was stopped.
 
-Set a custom timeout for long-running queries:
+Pass the cancellation token everywhere so that shutdown is not held up by a running query.
 
-```csharp
-// Default timeout is 30 seconds
-// For long-running queries, increase the timeout
-string query = "EXEC LongRunningStoredProcedure";
+## Database differences
 
-await foreach (var result in _db.ExecuteReadAsync<Result>(
-    query,
-    parameters: null,
-    timeout: 300)) // 5 minutes
-{
-    // Process results
-}
-```
+| | SQL Server | PostgreSQL |
+| --- | --- | --- |
+| Parameters | `@name` | `@name` |
+| First rows | `SELECT TOP 10 ...` | `... LIMIT 10` |
+| Generated key | `OUTPUT INSERTED.id` | `RETURNING id` |
+| List parameter | `OPENJSON(@ids)` | `= ANY(@ids)` |
+| Current time | `SYSDATETIMEOFFSET()` | `now()` |
+| Transaction calls | Block for one round trip | Asynchronous |
 
-### Cancellation Support
+## Best practices
 
-All methods support cancellation tokens:
-
-```csharp
-using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-
-try
-{
-    await foreach (var item in _db.ExecuteReadAsync<Item>(
-        query,
-        parameters,
-        cancellationToken: cts.Token))
-    {
-        // Process item
-    }
-}
-catch (OperationCanceledException)
-{
-    Console.WriteLine("Query was cancelled");
-}
-```
-
-## Helper Methods
-
-### `DB.pars()` - Parameter Builder
-
-The static `pars()` method provides a convenient way to create parameter arrays:
-
-```csharp
-// Instead of:
-var parameters = new SqlParameter[]
-{
-    new SqlParameter("@name", "John"),
-    new SqlParameter("@age", 30),
-    new SqlParameter("@active", true)
-};
-
-// You can write:
-var parameters = DB.pars(
-    ("@name", "John"),
-    ("@age", 30),
-    ("@active", true)
-);
-```
-
-**Note**: `null` values are automatically converted to `DBNull.Value`.
-
-#### `DateTime` parameters are bound as `datetime2`
-
-`SqlParameter` infers `SqlDbType.DateTime` for a CLR `DateTime`. Legacy `datetime` only stores
-1/300 of a second, so roughly two of every three millisecond values are silently re-rounded on the
-way to the server — `.001` becomes `.000`, `.002` becomes `.0033333`, `.999` rolls into the next
-second. Against a `datetime2` column that corrupts inserts, and shifts `WHERE` boundaries by a row:
-a keyset cursor whose value rounds up repeats rows, one that rounds down skips them.
-
-`DB.pars()` therefore binds every `DateTime` as `SqlDbType.DateTime2`. No scale is set, so the value
-travels as `datetime2(7)` and SQL Server rounds it to whatever the target column declares — a
-`datetime2(3)` column still stores milliseconds.
-
-`DateTimeOffset` was never affected: SqlClient already infers the full-precision type for it.
-
-**If your column is a legacy `datetime`**, this changes comparisons whose bound is a value that
-column cannot hold — only whole multiples of 10 ms are, plus anything read back out of the column.
-The client used to snap the bound to the column's grid; now the column is widened for the comparison
-instead. `WHERE created = @t` with `@t` of `.789` used to match a row stored as `.790`, and no
-longer does. Compare a range, or round the value yourself:
-
-```csharp
-// On a legacy datetime column, prefer a range over exact equality
-const string query = "SELECT * FROM settlements WHERE credit_dt >= @from AND credit_dt < @to";
-var parameters = DB.pars(("@from", at), ("@to", at.AddMilliseconds(4)));
-```
-
-Writes are unaffected either way — SQL Server rounds on assignment exactly as the client used to, so
-the same value lands in a legacy `datetime` column. Index seeks are unaffected too: SQL Server plans
-a dynamic seek over the converted range rather than scanning.
-
-A caller that genuinely needs the old type can still overwrite it on the returned array:
-
-```csharp
-var parameters = DB.pars(("@t", value));
-parameters[0].SqlDbType = SqlDbType.DateTime; // opt back out
-```
-
-## Best Practices
-
-1. **Always use parameterized queries**: Never concatenate user input directly into SQL strings
-
-   ```csharp
-   // ❌ BAD - SQL injection risk
-   var query = $"SELECT * FROM users WHERE name = '{userName}'";
-
-   // ✅ GOOD - Safe parameterized query
-   var query = "SELECT * FROM users WHERE name = @name";
-   var parameters = new SqlParameter[] { new SqlParameter("@name", userName) };
-   ```
-
-2. **Use streaming for large result sets**: Process rows as they arrive instead of loading everything into memory
-
-   ```csharp
-   // ✅ GOOD - Streams results
-   await foreach (var item in _db.ExecuteReadAsync<Item>(query))
-   {
-       await ProcessItem(item);
-   }
-
-   // ⚠️ Use with caution - loads all into memory
-   var allItems = await _db.ExecuteReadAsync<Item>(query).ToArrayAsync();
-   ```
-
-3. **Handle null values**: Properties in your result objects should be nullable if the database column can be NULL
-
-   ```csharp
-   public class User
-   {
-       public string Name { get; set; }
-       public string? Email { get; set; } // Nullable if column can be NULL
-       public DateTime? LastLogin { get; set; } // Nullable DateTime
-   }
-   ```
-
-4. **Use appropriate timeouts**: Set longer timeouts for queries that are expected to take a long time
-
-   ```csharp
-   // For data migration or bulk operations
-   await _db.ExecuteReadAsync<Result>(query, timeout: 600); // 10 minutes
-   ```
-
-5. **Leverage cancellation tokens**: Always pass cancellation tokens to support graceful shutdown
-
-   ```csharp
-   await foreach (var item in _db.ExecuteReadAsync<Item>(
-       query,
-       cancellationToken: stoppingToken))
-   {
-       // Process item
-   }
-   ```
-
-6. **Use WITH (NOLOCK) for read-only queries**: When reading data that doesn't need to be transactionally consistent, use `WITH (NOLOCK)` to avoid blocking
-
-   ```csharp
-   string query = "SELECT * FROM jobs2 WITH (NOLOCK) WHERE status = @status";
-   ```
-
-7. **Match property names to column names**: Property names are matched case-insensitively, but keeping them similar improves readability
-   ```csharp
-   // SQL column: jobId
-   // C# property: JobId ✅ or jobId ✅ or JOBID ✅
-   ```
-
-8. **Verify row counts for critical operations**:
-
-    ```csharp
-    int rowsAffected = await _db.ExecuteNonQueryAsync(updateQuery, params, ct);
-   
-    if (rowsAffected == 0)
-    {
-         throw new NotFoundException("Record not found");
-    }
-    ```
-
-9. **Use the right method for the job**:
-
-    ```csharp
-    // ✅ SELECT queries - use ExecuteReadAsync
-    await foreach (var user in _db.ExecuteReadAsync<User>(selectQuery, params))
-   
-    // ✅ INSERT/UPDATE/DELETE - use ExecuteNonQueryAsync
-    int rows = await _db.ExecuteNonQueryAsync(insertQuery, params, cancellationToken: ct);
-   
-    // ✅ Single value queries - use ExecuteScalarAsync
-    int count = await _db.ExecuteScalarAsync<int>(countQuery, params, cancellationToken: ct);
-   
-    // ✅ Multiple related operations - use a transaction
-    var result = await _db.RunInTransaction(
-        transaction => SaveRelatedRecords(transaction, ct),
-        ct
-    );
-    ```
-
-## Summary
-
-The `DB` class provides:
-
-- ✅ Streaming results with `ExecuteReadAsync<T>` for efficient memory usage
-- ✅ Non-query operations with `ExecuteNonQueryAsync` for INSERT/UPDATE/DELETE
-- ✅ Scalar queries with `ExecuteScalarAsync<T>` for COUNT, MAX, etc.
-- ✅ Transactions with `RunInTransaction<T>` or `BeginTransactionAsync` for atomic operations
-- ✅ Automatic type mapping to C# objects
-- ✅ Parameterized queries for security
-- ✅ Support for multiple return types (objects, strings, JsonObject, atomic types)
-- ✅ SQL script execution with GO statements
-- ✅ Info message callbacks
-- ✅ Configurable timeouts
-- ✅ Cancellation support
-
-By following these patterns and best practices, you can efficiently and safely interact with your SQL Server database in your microservices.
+- Select the columns you need rather than `*`.
+- Stream large results; do not collect them in memory first.
+- Check the affected row count when an update must have matched.
+- `WITH (NOLOCK)` can return uncommitted, duplicate or missing rows. Use it only where wrong answers are acceptable.
 
 ---
 

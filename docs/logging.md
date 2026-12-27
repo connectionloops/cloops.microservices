@@ -7,7 +7,8 @@ The `cloops.microservices` SDK uses [Serilog](https://serilog.net/) for structur
 1. [Getting a Logger Through Dependency Injection](#getting-a-logger-through-dependency-injection)
 2. [Using the Logger](#using-the-logger)
 3. [Customizing Log Levels](#customizing-log-levels)
-4. [Production Logging Setup](#production-logging-setup)
+4. [Following One Request Across Services](#following-one-request-across-services)
+5. [Production Logging Setup](#production-logging-setup)
 
 ## Getting a Logger Through Dependency Injection
 
@@ -111,7 +112,7 @@ export DEBUG=true
 This will:
 
 - Set the minimum log level to `Debug`
-- Allow `LogDebug` and `LogTrace` messages to be emitted
+- Emit `LogDebug` messages. `LogTrace` messages are still dropped
 
 ### Environment-Based Configuration
 
@@ -121,6 +122,29 @@ The logging configuration is automatically adjusted based on the environment:
 - **Non-Production:** Logs are output in a human-readable, colorized format for easier development
 
 The environment is determined by the `DOTNET_ENVIRONMENT` environment variable and defaults to `Production`. Set it to `Development`, or any non-`Production` value, to render logs in a human-friendly console format.
+
+## Following One Request Across Services
+
+Search your logs for a **trace ID**. Every log written while handling a request carries it, and it travels to other services in HTTP and NATS headers. There is nothing to configure, and it works without a telemetry collector.
+
+Production JSON has the full ID in `@tr` (span ID in `@sp`):
+
+```json
+{"@t":"2026-12-25T00:55:45.13Z","@mt":"Order accepted","@tr":"618e42cdeacd4c1a5cd5c63a02126a92","@sp":"0bf7239e2c9e684e","Application":"orders"}
+```
+
+The development console shows its first 8 characters:
+
+```text
+[16:55:52 INF 83128869] service A handling REST
+[16:55:52 INF 83128869] service B handling NATS
+```
+
+| Code running in | Trace ID |
+| --- | --- |
+| REST handler | Automatic. Continues the caller's `traceparent` header if there is one |
+| NATS consumer | Automatic. If you pin `cloops.nats` 2.0.0, add [one line](./tracing.md#nats-consumers-on-cloopsnats-200) |
+| Background service | Start an activity per unit of work, see [Tracing](./tracing.md#your-own-spans) |
 
 ## Production Logging Setup
 
@@ -186,6 +210,7 @@ The SDK automatically enriches all logs with:
 
 - **Application name** (from `AssemblyName`)
 - **Thread ID** and **Thread Name**
+- **Trace ID** and **Span ID** (see [above](#following-one-request-across-services))
 - **Log context** (from `LogContext`)
 - **Timestamp** and **Log Level**
 

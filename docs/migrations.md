@@ -1,8 +1,8 @@
 # Database Migrations
 
-Part of [Microsoft SQL Server](./mssql.md) in [Data Persistence](./data-persistence.md).
+Part of [SQL Server and PostgreSQL](./mssql.md) in [Data Persistence](./data-persistence.md).
 
-`cloops.microservices` can run SQL Server schema migrations at startup using [DbUp](https://github.com/DbUp/DbUp). The SDK looks for a `migrations` directory next to the app binary, coordinates execution with a NATS distributed lock, and applies any pending `.sql` scripts before caches, background jobs, and Kestrel start.
+`cloops.microservices` can run SQL Server or PostgreSQL schema migrations at startup using [DbUp](https://github.com/DbUp/DbUp). The SDK looks for a `migrations` directory next to the app binary, takes a lock in the database, and applies any pending `.sql` scripts before caches, background jobs, and Kestrel start.
 
 ## Quick Start
 
@@ -15,7 +15,7 @@ your-service/
     002.add.user.status.sql
 ```
 
-Each migration is just a SQL file that DbUp runs once and records in its journal table:
+Each migration is a SQL file, written for your database, that DbUp runs once and records in its journal table. For SQL Server:
 
 ```sql
 CREATE TABLE dbo.users
@@ -37,11 +37,14 @@ Make sure the folder is copied to the build output so it sits at the same level 
 </ItemGroup>
 ```
 
-Configure the SQL Server connection string env variable in doppler. below is an example
+Set the connection string in Doppler. It also [selects the database](./db.md#connecting):
 
 ```bash
-CNSTR="Server=localhost;Database=mydb;User Id=sa;Password=..."
+CNSTR="Server=localhost;Database=mydb;User Id=sa;Password=..."   # SQL Server
+CNSTR="postgres://user:password@localhost:5432/mydb"             # PostgreSQL
 ```
+
+The database itself must already exist.
 
 When the app starts, the SDK checks `AppContext.BaseDirectory/migrations`. If the directory exists and `ENABLE_MIGRATIONS` is not `False`, pending scripts are applied through DbUp.
 
@@ -63,22 +66,34 @@ Use zero-padded prefixes such as `001`, `002`, `010`, and avoid relying on case 
 
 ## Startup Behavior
 
-Hosted services start in registration order:
+Migrations run before cache services, user background services and Kestrel start.
 
-1. NATS lifecycle service connects first.
-2. Database migrations wait briefly for NATS and acquire a distributed lock.
-3. Cache services and user background services start.
-4. Kestrel starts listening.
+When several pods start together, one takes a lock in the database and migrates. The others wait for it, then check again, find nothing pending, and start on the finished schema. The lock is `sp_getapplock` on SQL Server and `pg_advisory_lock` on PostgreSQL, so NATS is not involved. It belongs to a database session: if the migrating pod dies, the database releases it and the next pod takes over.
 
-This prevents application work from running against a partially migrated schema. If migration SQL is executed and fails, startup fails.
+There is one lock per database, so services that share a database also wait for each other's migrations.
 
-If NATS is unavailable or the migration lock cannot be acquired, migrations are skipped and the SDK logs a clear warning. This usually means another pod may be applying migrations. For this reason, migrations should be backward compatible during rolling deploys.
+Startup fails, and the pod restarts, when:
+
+- a script fails;
+- the connection holding the lock is lost, which is checked after every script;
+- a single command runs for more than 10 minutes;
+- another pod still holds the lock after 15 minutes.
+
+Give the pod a startup probe that allows for your longest migration, so Kubernetes does not kill it midway.
+
+A shutdown request takes effect after the script that is running.
+
+On PostgreSQL, connect directly or through a pooler in *session* mode. PgBouncer in transaction mode breaks session locks.
+
+### Upgrading from an SDK that locked through NATS
+
+Older versions take a NATS lock and this one takes a database lock, so the two do not exclude each other. Do not ship a new migration in the deploy that upgrades the SDK; add it in the next one.
 
 ## Configuration
 
 | Variable            | Required                 | Default | Meaning                                                                     |
 | ------------------- | ------------------------ | ------- | --------------------------------------------------------------------------- |
-| `CNSTR`             | Yes, when migrations run | None    | SQL Server connection string used by DbUp.                                  |
+| `CNSTR`             | Yes, when migrations run | None    | SQL Server or PostgreSQL connection string.                                 |
 | `ENABLE_MIGRATIONS` | No                       | `True`  | Set to `False` to skip migrations even when the `migrations` folder exists. |
 
 No extra setting is needed to enable migrations. The presence of the output `migrations` directory is the convention.
@@ -87,11 +102,14 @@ No extra setting is needed to enable migrations. The presence of the output `mig
 
 - Use forward-only, ordered filenames such as `001_create_table.sql`, `002_add_column.sql`.
 - Do not edit scripts that may already have run in any shared environment. Add a new migration instead.
-- Keep migrations backward compatible with the currently deployed application version. This matters during multi-pod rolling deploys and when one pod skips because another pod holds the lock.
+- Keep migrations backward compatible with the currently deployed application version. During a rolling deploy, old pods keep serving on the new schema.
 - Prefer additive changes first: create nullable columns, deploy compatible code, backfill, then tighten constraints in a later migration.
 - Keep destructive changes explicit and delayed until old app versions are gone.
 - Test migrations against a disposable database before shipping.
 - Keep scripts small enough that startup does not block for a long time.
+- Scripts are not wrapped in a transaction. A script that fails halfway is run again from the top, so keep each one to a single change or make it safe to repeat.
+- Do not use DbUp `$variables$`; they are turned off so that PostgreSQL function bodies such as `$body$` work.
+- On PostgreSQL, quote function bodies with `$$`. DbUp cannot run the `BEGIN ATOMIC` form, because it splits scripts on semicolons.
 - Remember that DbUp journals script names. Renaming an already-applied script makes it look new.
 - Append new migrations (create new file) instead of inserting files into an already-shipped sequence.
 

@@ -4,81 +4,99 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# One run at a time, so two quick merges cannot compute the same version.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   PROJECT: cloops.microservices.sdk.csproj
+  TEST_PROJECT: tests/cloops.microservices.sdk.Tests/cloops.microservices.sdk.Tests.csproj
   BUILD_CONFIGURATION: Release
-  MAJOR: 1
-  MINOR: 1
+  MAJOR: 2
+  MINOR: 0
 
 jobs:
   build:
     name: Build and Test
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
-    # The DB.pars date/time tests assert SQL Server's own conversion and comparison behaviour, so
-    # they need a real server; without one they skip and prove nothing.
-    services:
-      sqlserver:
-        image: mcr.microsoft.com/mssql/server:2022-latest
-        env:
-          ACCEPT_EULA: "Y"
-          MSSQL_SA_PASSWORD: "Str0ng!Passw0rd"
-          MSSQL_PID: Developer
-        ports:
-          - 14333:1433
+    outputs:
+      version: ${{ steps.version.outputs.PACKAGE_VERSION }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Setup .NET 10.0 SDK
+      - name: Setup .NET SDKs
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: "10.0.x"
+          # 11.0 builds both target frameworks; 10.0 supplies the runtime for the net10.0 test run.
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
+      # PATCH = highest existing v{MAJOR}.{MINOR}.* tag + 1, or 0 for a new MAJOR.MINOR line.
       - name: Calculate package version
         id: version
         run: |
-          VERSION="${{ env.MAJOR }}.${{ env.MINOR }}.${{ github.run_number }}"
+          PREFIX="${{ env.MAJOR }}.${{ env.MINOR }}"
+          LAST=$(git ls-remote --tags --refs origin "refs/tags/v${PREFIX}.*" \
+            | sed -E "s|.*refs/tags/v${PREFIX//./\\.}\.||" \
+            | grep -E '^[0-9]+$' | sort -n | tail -1)
+          if [ -z "$LAST" ]; then PATCH=0; else PATCH=$((LAST + 1)); fi
+          VERSION="${PREFIX}.${PATCH}"
           echo "PACKAGE_VERSION=$VERSION" >> $GITHUB_OUTPUT
           echo "Package version: $VERSION"
 
-      - name: Restore dependencies
-        run: dotnet restore ${{ env.PROJECT }}
+      - name: Start test servers
+        run: docker compose -f tests/compose.yml up --detach --wait
 
-      - name: Build project
-        run: dotnet build ${{ env.PROJECT }} --configuration ${{ env.BUILD_CONFIGURATION }} --no-restore -p:Version=${{ steps.version.outputs.PACKAGE_VERSION }}
-
-      - name: Wait for SQL Server
-        # The mssql image ships no healthcheck, so poll the port rather than let the integration
-        # tests skip themselves on a server that was simply still starting.
-        run: |
-          for i in $(seq 1 60); do
-            if (echo > /dev/tcp/127.0.0.1/14333) >/dev/null 2>&1; then
-              echo "SQL Server accepting connections after ${i}s"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "SQL Server did not come up; date/time integration tests will skip." >&2
+      # Builds the SDK too, once: the tests and the package below both use this output.
+      - name: Build
+        run: dotnet build ${{ env.TEST_PROJECT }} --configuration ${{ env.BUILD_CONFIGURATION }} -p:Version=${{ steps.version.outputs.PACKAGE_VERSION }}
 
       - name: Run tests
-        # No --no-build here: the build step above builds only $PROJECT, so the test project
-        # still needs to be built.
         env:
           CLOOPS_TEST_SQL_CONNECTION_STRING: "Server=127.0.0.1,14333;User Id=sa;Password=Str0ng!Passw0rd;TrustServerCertificate=True;Encrypt=False;Database=master"
-        run: dotnet test tests/cloops.microservices.sdk.Tests/cloops.microservices.sdk.Tests.csproj --configuration ${{ env.BUILD_CONFIGURATION }} --verbosity normal
-        continue-on-error: true
+          CLOOPS_TEST_POSTGRES_CONNECTION_STRING: "Host=127.0.0.1;Port=15432;Username=postgres;Password=pgpass;Database=postgres"
+          CLOOPS_TEST_NATS_URL: "nats://127.0.0.1:14222"
+          CLOOPS_TEST_MINIO_ENDPOINT: "127.0.0.1:19000"
+          CLOOPS_TEST_MANTICORE_URL: "http://127.0.0.1:19308"
+        run: dotnet test ${{ env.TEST_PROJECT }} --configuration ${{ env.BUILD_CONFIGURATION }} --no-build --logger "trx;LogFilePrefix=tests" --results-directory TestResults
+
+      # Server tests skip themselves when their server is missing, which would prove nothing here.
+      - name: Fail if tests were skipped
+        run: |
+          if grep -h 'outcome="NotExecuted"' TestResults/*.trx | grep -o 'testName="[^"]*"'; then
+            echo "::error::The tests listed above were skipped."
+            exit 1
+          fi
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v5
         with:
           name: test-results
-          path: "**/TestResults/**/*"
+          path: TestResults
           if-no-files-found: ignore
+
+      - name: Pack NuGet package
+        run: dotnet pack ${{ env.PROJECT }} --configuration ${{ env.BUILD_CONFIGURATION }} --no-build --output ./artifacts -p:Version=${{ steps.version.outputs.PACKAGE_VERSION }}
+
+      - name: Upload package
+        uses: actions/upload-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./artifacts/*.nupkg
+          if-no-files-found: error
 
   publish:
     name: Publish to NuGet
@@ -89,41 +107,22 @@ jobs:
     # Must match the Trusted Publishing policy on nuget.org (repo, workflow file, environment).
     environment: production
     permissions:
+      # Tag and release.
       contents: write
-      packages: write
       # Required to mint the OIDC token that NuGet/login exchanges for a short-lived API key.
       id-token: write
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Setup .NET 10.0 SDK
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Calculate package version
-        id: version
-        run: |
-          VERSION="${{ env.MAJOR }}.${{ env.MINOR }}.${{ github.run_number }}"
-          echo "PACKAGE_VERSION=$VERSION" >> $GITHUB_OUTPUT
-          echo "Package version: $VERSION"
-
-      - name: Restore dependencies
-        run: dotnet restore ${{ env.PROJECT }}
-
-      - name: Build project
-        run: dotnet build ${{ env.PROJECT }} --configuration ${{ env.BUILD_CONFIGURATION }} --no-restore -p:Version=${{ steps.version.outputs.PACKAGE_VERSION }}
-
-      - name: Pack NuGet package
-        run: dotnet pack ${{ env.PROJECT }} --configuration ${{ env.BUILD_CONFIGURATION }} --no-build --output ./artifacts -p:Version=${{ steps.version.outputs.PACKAGE_VERSION }}
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v5
+      - name: Download the tested package
+        uses: actions/download-artifact@v5
         with:
           name: nuget-packages
-          path: ./artifacts/**/*.nupkg
+          path: ./artifacts
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
 
       # Trusted Publishing: exchange this run's OIDC token for a short-lived NuGet API key.
       # No stored NUGET_API_KEY secret, nothing to expire or rotate.
@@ -134,13 +133,13 @@ jobs:
           user: ${{ vars.NUGET_USER }}
 
       - name: Push to NuGet
-        run: dotnet nuget push ./artifacts/**/*.nupkg --api-key ${{ steps.nuget_login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push ./artifacts/*.nupkg --api-key ${{ steps.nuget_login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Create GitHub Tag
         uses: actions/github-script@v8
         with:
           script: |
-            const version = '${{ steps.version.outputs.PACKAGE_VERSION }}';
+            const version = '${{ needs.build.outputs.version }}';
             const tag = `v${version}`;
 
             // Check if tag already exists
@@ -171,7 +170,7 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            const version = '${{ steps.version.outputs.PACKAGE_VERSION }}';
+            const version = '${{ needs.build.outputs.version }}';
             const tag = `v${version}`;
 
             // Check if release already exists
@@ -199,4 +198,3 @@ jobs:
                 throw error;
               }
             }
-

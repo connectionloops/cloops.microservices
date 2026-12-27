@@ -38,7 +38,7 @@ NATS JetStream provides persistent messaging capabilities. Your microservice may
 - **Consumers**: Configure how messages are delivered to your service instances
 - **Subject mappings**: Ensure stream subjects match what your application expects
 
-> Look into [Nats Controller for Kubernetes] (https://github.com/nats-io/nack) for GitOps route of setting this up in kubernetes cluster.
+> Look into [Nats Controller for Kubernetes](https://github.com/nats-io/nack) for GitOps route of setting this up in kubernetes cluster.
 
 ### Common Approaches
 

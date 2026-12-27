@@ -7,17 +7,18 @@ The `cloops.microservices` SDK provides built-in metrics collection using [Syste
 1. [Overview](#overview)
 2. [Out-of-the-Box Metrics](#out-of-the-box-metrics)
 3. [Creating Custom Metrics](#creating-custom-metrics)
-4. [Using Metrics in Your Services](#using-metrics-in-your-services)
+4. [Using Metrics in Your Services](#more-on-using-custom-metrics-in-your-services)
 5. [OpenTelemetry Integration](#opentelemetry-integration)
 6. [Metric Types](#metric-types)
 7. [Best Practices](#best-practices)
 
 ## Overview
 
-The SDK provides two types of metrics:
+The SDK provides these metrics:
 
 1. **Automatic NATS Metrics**: Automatically tracked for all NATS message handlers
-2. **Custom Application Metrics**: Metrics you define for your business logic
+2. **Automatic REST Metrics**: Duration and in-flight count of inbound HTTP requests
+3. **Custom Application Metrics**: Metrics you define for your business logic
 
 All metrics are automatically exported via OpenTelemetry if configured, making them available to:
 
@@ -31,7 +32,7 @@ The SDK automatically provides `NatsMetricsService` which tracks NATS message pr
 
 ### Available NATS Metrics
 
-The `NatsMetricsService` automatically tracks the following metric:
+The `NatsMetricsService` automatically tracks how long your handlers take:
 
 **`nats_sub_msg_process_milliseconds`** (Histogram)
 
@@ -48,29 +49,40 @@ This histogram automatically generates three metric series:
 - `nats_sub_msg_process_milliseconds_sum`: Sum of all processing durations
 - `nats_sub_msg_process_milliseconds_bucket`: Histogram buckets for quantile calculations (p50, p95, p99, etc.)
 
+You also get these, all labelled with `consumer`. They come from `cloops.nats`, which the SDK brings:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `nats_consumer_pending` | Gauge | Messages waiting in the stream, as of the last message received |
+| `nats_consumer_in_flight` | Gauge | Handlers running now |
+| `nats_consumer_retries` | Counter | JetStream messages that will be delivered again after a failure. Also has `fn` |
+| `nats_consumer_terminations` | Counter | JetStream messages given up on. Also has `fn`. Alert on this one, unless the consumer sets `DeadLetter` |
+| `nats_consumer_dead_letters` | Counter | JetStream messages stored on a [dead-letter](./consumer.md#dead-letters) subject. Also has `fn`. Alert on this one |
+
 ### Automatic Tracking
 
 Metrics are automatically recorded for all NATS message handlers. You don't need to do anything - the SDK handles it:
 
 ```csharp
 using CLOOPS.NATS.Attributes;
-using CLOOPS.NATS;
+using CLOOPS.NATS.Meta;
+using NATS.Client.Core;
 
-namespace YourApp.Services;
+namespace YourApp.Controllers;
 
-public class OrderService
+public class OrderController
 {
     [NatsConsumer("orders.process")]
     public async Task<NatsAck> ProcessOrder(NatsMsg<Order> msg, CancellationToken ct)
     {
         // Your business logic here
-        await ProcessOrderAsync(msg.Data);
+        await ProcessOrderAsync(msg.Data!);
 
         // Metrics are automatically recorded:
         // - Processing duration
         // - Success/failure status
         // - Function name (ProcessOrder)
-        return NatsAck.Success;
+        return new NatsAck(_isAck: true);
     }
 }
 ```
@@ -82,6 +94,34 @@ The SDK automatically tracks:
 - Whether the handler succeeded or failed
 - Whether failures are retryable
 - The function name for filtering and aggregation
+
+### REST Metrics
+
+These come from ASP.NET Core's built-in meter:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `http.server.request.duration` | Histogram, seconds | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `network.protocol.version`, `error.type` |
+| `http.server.active_requests` | UpDownCounter | `http.request.method`, `url.scheme` |
+
+`http.route` is the route template (`/orders/{id}`), never the actual path, so label values stay bounded. `/healthz` and `/readyz` are left out of the duration histogram. A Prometheus-style store shows the histogram as `http_server_request_duration_seconds`.
+
+### Outbox Metrics
+
+On the `AppMetrics` meter, when the [outbox](./outbox.md) is on:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `outbox_oldest_age` | Gauge, seconds | Age of the oldest event. Alert on this one |
+| `outbox_backlog` | Gauge | Events waiting |
+| `outbox_published_total` | Counter | Events stored by a stream |
+| `outbox_failures_total` | Counter | Failed attempts to publish an event |
+
+Every pod reports the same gauges for the shared table, so use `max`, not `sum`.
+
+### Queue and Cache Metrics
+
+[Background work queues](./background-work-queues.md) and [caches](./caching.md) report their own metrics on the `AppMetrics` meter. See those pages for the list.
 
 ## Creating Custom Metrics
 
@@ -172,16 +212,20 @@ public class AppMetricsService
 Inject your metrics service into other services and use it to record metrics:
 
 ```csharp
+using CLOOPS.NATS.Attributes;
+using CLOOPS.NATS.Meta;
 using Microsoft.Extensions.Logging;
+using NATS.Client.Core;
+using YourApp.Services;
 
-namespace YourApp.Services;
+namespace YourApp.Controllers;
 
-public class OrderService
+public class OrderController
 {
-    private readonly ILogger<OrderService> _logger;
+    private readonly ILogger<OrderController> _logger;
     private readonly AppMetricsService _metrics;
 
-    public OrderService(ILogger<OrderService> logger, AppMetricsService metrics)
+    public OrderController(ILogger<OrderController> logger, AppMetricsService metrics)
     {
         _logger = logger;
         _metrics = metrics;
@@ -194,20 +238,20 @@ public class OrderService
 
         try
         {
-            await ProcessOrderAsync(msg.Data);
+            await ProcessOrderAsync(msg.Data!);
 
             // Record success metrics
-            _metrics.RecordOrderProcessed(msg.Data.OrderType, "success");
-            _metrics.RecordOrderProcessingTime(stopwatch.ElapsedMilliseconds, msg.Data.OrderType);
+            _metrics.RecordOrderProcessed(msg.Data!.OrderType, "success");
+            _metrics.RecordOrderProcessingTime(stopwatch.ElapsedMilliseconds, msg.Data!.OrderType);
 
-            return NatsAck.Success;
+            return new NatsAck(_isAck: true);
         }
         catch (Exception ex)
         {
             // Record failure metrics
-            _metrics.RecordOrderProcessed(msg.Data.OrderType, "failed");
+            _metrics.RecordOrderProcessed(msg.Data!.OrderType, "failed");
             _logger.LogError(ex, "Failed to process order");
-            return NatsAck.Fail;
+            return new NatsAck(_isAck: false);
         }
     }
 }
@@ -259,6 +303,7 @@ _metrics.OrdersProcessed.Add(1, tags.AsSpan());
 Here's a complete example of a background service using custom metrics:
 
 ```csharp
+using CLOOPS.microservices;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -288,9 +333,6 @@ public class CleanupService : BackgroundService
             {
                 var deletedCount = await CleanupOldRecordsAsync(stoppingToken);
 
-                // Record cleanup metrics
-                _metrics.RecordCleanupJobsCount(deletedCount);
-
                 _logger.LogInformation("Cleaned up {count} old records", deletedCount);
 
                 await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
@@ -318,12 +360,14 @@ The SDK automatically configures OpenTelemetry to export metrics from both `Nats
 
 ### Configuration
 
-Metrics are automatically exported if you configure the `OtelEndpoint` in base app settings. Use below environment variables to control the destination.
+Telemetry is exported only when `OTELENDPOINT` is set. Without it the SDK does not create the OpenTelemetry pipeline at all.
 
-- `CCNPOTELENDPOINT`
-  - OTEL collector gRPC endpoint for exporting telemetry. No default.
-- `CCNPOTELHEADERS`
-  - Additional OTEL headers required when sending telemetry. No default.
+- `OTELENDPOINT`
+  - OTLP **gRPC** endpoint of your collector, e.g. `http://alloy:4317`. No default.
+- `OTELHEADERS`
+  - Extra OTLP headers, e.g. `key1=value1,key2=value2`. No default.
+
+> The first SDK releases read `CCNPOTELENDPOINT` and `CCNPOTELHEADERS`. Current ones ignore those names.
 
 > You can use something like [alloy](https://grafana.com/docs/alloy/latest/) to provide the gRPC endpoint and then dump it into any metrics store of your choice. We recommend using VictoriaMetrics for metrics storage.
 
@@ -333,7 +377,9 @@ The SDK automatically:
 2. Adds both `NatsMetrics` and `AppMetrics` meters
 3. Configures OTLP exporter if endpoint is provided
 4. Adds runtime instrumentation (GC, thread pool, etc.)
-5. Adds HTTP client and SQL client instrumentation
+5. Adds REST server, HTTP client, SQL Server and PostgreSQL client instrumentation
+
+The same endpoint receives traces, see [Tracing](./tracing.md).
 
 ### Exporting to Observability Platforms
 
@@ -387,7 +433,7 @@ RequestDuration.Record(123.45, tags.AsSpan());
 
 ### Gauge
 
-Use for metrics that can go up or down (e.g., current queue size, active connections):
+Use for metrics that can go up or down (e.g., current queue size, active connections). The callback runs each time metrics are collected:
 
 ```csharp
 public ObservableGauge<long> ActiveConnections { get; }
@@ -395,9 +441,9 @@ public ObservableGauge<long> ActiveConnections { get; }
 // In constructor
 ActiveConnections = _meter.CreateObservableGauge<long>(
     "active_connections",
+    () => GetCurrentConnectionCount(),
     "count",
-    "Current number of active connections",
-    () => GetCurrentConnectionCount()
+    "Current number of active connections"
 );
 ```
 

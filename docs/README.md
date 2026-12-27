@@ -11,9 +11,9 @@ This documentation is designed to guide you through building microservices with 
 - 🚀 **Getting Started**: Installation and setup instructions
 - 🔧 **Core Concepts**: Dependency injection, configuration, controller and service registration
 - 📡 **NATS Integration**: Building controllers with consumers and implementing request-reply or publish-subscribe patterns
-- 💾 **Data Persistence**: SQL Server, TigerBeetle, and other storage backends for relational, searchable, and transactional workloads
-- 🌐 **Communication**: Inter-service calls and lightweight REST endpoints
-- ⚡ **Advanced Features**: Distributed locking, observability, and more
+- 💾 **Data Persistence**: SQL Server, PostgreSQL, TigerBeetle, Manticore, MinIO and NATS KV for relational, searchable, and transactional workloads
+- 🌐 **Communication**: Inter-service calls, lightweight REST endpoints, readiness and graceful shutdown
+- ⚡ **Advanced Features**: Caching, feature flags, background work, distributed locks, observability, and more
 
 ### Prerequisites
 
@@ -36,27 +36,30 @@ Before diving in, it's recommended that you:
 - **7. 🎮 [Controllers](./controllers.md)**
 - **8. 🔧 [Services](./services.md)**
 - **9. 💾 [Data Persistence](./data-persistence.md)**
-  - **9.1. 🗃️ [Microsoft SQL Server (relational)](./mssql.md)**
+  - **9.1. 🗃️ [SQL Server and PostgreSQL (relational)](./mssql.md)**
     - **9.1.1. [Making SQL Database Calls](./db.md)**
     - **9.1.2. [Database Migrations](./migrations.md)**
-  - **9.2. 🔍 [Manticore (searchable documents) (WIP)](./manticore.md)**
+    - **9.1.3. [Outbox and Inbox](./outbox.md)**
+  - **9.2. 🔍 [Manticore (searchable documents)](./manticore.md)**
   - **9.3. 🗄️ [NimbusDb (object store backed) (WIP)](./nimbusdb.md)**
   - **9.4. 🐯 [TigerBeetle (transactional workloads)](./tigerbeetle.md)**
   - **9.5. 📦 [NATS KV](./kv.md)**
-  - **9.6. 📦 [MinIO (WIP)](./min-io.md)**
+  - **9.6. 📦 [MinIO (files and blobs)](./min-io.md)**
 - **10. 🌐 [Invoking other services](./api.calls.md)**
-- **11. 🌎 [Lightweight REST Endpoints](./rest.md)**
+- **11. 🌎 [Lightweight REST Endpoints, Readiness and Shutdown](./rest.md)**
 - **12. 🧪 [Manually Testing Microservices on local](./testing.md)**
 - **13. 📊 Observability**
   - **13.1. 📝 [Logging](./logging.md)**
   - **13.2. 📈 [Metrics](./metrics.md)**
-  - **13.3. 🔍 Tracing (WIP)**
-- **14. 🚩 Feature Flagging (WIP)**
+  - **13.3. 🔍 [Tracing](./tracing.md)**
+- **14. 🚩 [Feature Flags](./feature-flags.md)**
 - **15. [Background Processing](./background-processing.md)**
-  - **15.1 ⏰ [Background Jobs (cron based)](./background-jobs.md)**
-  - **15.2 [Work Queue (WIP)](./)**
+  - **15.1 ⏰ [Background Jobs (cron, `CronBackgroundService`)](./background-jobs.md)**
+  - **15.2 📥 [Background Work Queues](./background-work-queues.md)**
 - **16. 🔒 [Distributed Locks](./distributed-locks.md)**
-- **17. 🔐 Decentralized JWT Auth for UI**
+- **17. 🔐 [Decentralized JWT Auth for UI](./ui-jwt-auth.md)**
 - **18. 💨 [Caching](./caching.md)**
 - **19. 🧭 [Additional Setup](./additional-setup.md)**
 - **20. ❄️ [Snowflake ID Generation](./snowflake-id.md)**
+- **21. 🗺️ [Roadmap](./roadmap.md)**
+- **22. 📜 [Change Log](./change-log.md)**

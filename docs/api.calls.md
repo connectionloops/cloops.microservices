@@ -83,7 +83,7 @@ public class WeatherService : BaseHttpService
     {
         client.BaseAddress = new Uri("https://api.weather.com/");
         client.DefaultRequestHeaders.Add("X-API-Key", "your-api-key");
-        client.Timeout = TimeSpan.FromSeconds(30);
+        client.Timeout = TimeSpan.FromSeconds(10); // optional, see Timeouts below
     }
 }
 ```
@@ -260,6 +260,43 @@ public async Task<string?> FetchDataAsync(string url, CancellationToken ct = def
     }
 }
 ```
+
+### Timeouts
+
+Every client from `IHttpClientFactory`, including those from `BaseHttpService`, gives up after **30 seconds**. Change the default for the whole service with `HTTP_TIMEOUT_SECONDS`. A client with its own timeout keeps it, wherever you register it:
+
+```csharp
+// In the HTTP service
+protected override void ConfigureClient(HttpClient client) => client.Timeout = TimeSpan.FromMinutes(3);
+
+// Or in Program.cs, for a named client
+app.builder.Services.AddHttpClient("ai", client => client.Timeout = TimeSpan.FromMinutes(3));
+```
+
+**What it covers:** the whole call, from connecting to the last byte of the body. Redirects count, and so do all attempts and waits of a retry handler: they share one timeout. The exception is `AddStandardResilienceHandler` from Microsoft.Extensions.Http.Resilience: it switches `HttpClient.Timeout` off, so set its `TotalRequestTimeout` instead, and catch `TimeoutRejectedException`.
+
+**What it doesn't cover:** a body you stream yourself, with `HttpCompletionOption.ResponseHeadersRead` or `GetStreamAsync`. The timeout ends when the headers arrive, and a stalled stream then waits forever. Pass the reads a token from a `CancellationTokenSource` with `CancelAfter`.
+
+**What you catch:** a `TaskCanceledException` with a `TimeoutException` inside. It is not an `HttpRequestException`, and a consumer exception handler that matches `TimeoutException` doesn't see it either. A real cancellation has no `TimeoutException` inside:
+
+```csharp
+catch (TaskCanceledException ex) when (ex.InnerException is TimeoutException)
+{
+    _logger.LogWarning("The provider did not answer in time");
+    throw; // in a durable consumer, NATS delivers the message again
+}
+```
+
+A call that timed out may still have worked. Before you repeat a write, send the provider an idempotency key if it accepts one.
+
+#### Choosing a value
+
+In a durable consumer, the whole handler must finish within the consumer's `AckWait`. Otherwise NATS delivers the message again while the first call is still running. Add up all calls the handler makes one after another, and leave room for the rest of its work.
+
+A consumer also reads messages ahead, and `AckWait` already counts while they wait for a free worker. So when a provider hangs, a short timeout alone doesn't prevent duplicates. **Set [`HeartbeatFor`](./consumer.md#retries-and-long-handlers) on every durable consumer that makes slow HTTP calls:** it then takes one message per free worker.
+
+- **`AckWait` of 30 seconds, the NATS default:** the 30-second timeout is too long. Set `HTTP_TIMEOUT_SECONDS=20` or lower, or raise `AckWait`.
+- **Slow calls, such as AI providers:** give that client its own timeout, and set `HeartbeatFor` above it, for example a timeout of 3 minutes with `HeartbeatFor = "4m"`. `HeartbeatFor` only delays redelivery. It doesn't stop a hung call, so you need both.
 
 ## Making Calls to Cloops Microservices
 
@@ -551,7 +588,7 @@ public class OrderProcessingService
 
 2. **Create clients per outbound call**: NATS consumers are singleton, so create a client from `IHttpClientFactory` or `BaseHttpService.CreateClient()` inside each method call
 
-3. **Customize clients in one place**: Override `ConfigureClient` for base URLs, headers, and timeouts, or override `CreateClient` for advanced behavior
+3. **Customize clients in one place**: Override `ConfigureClient` for base URLs, headers, and [timeouts](#timeouts), or override `CreateClient` for advanced behavior
 
 4. **Always handle errors**: Wrap HTTP calls in try-catch blocks to handle network failures
 

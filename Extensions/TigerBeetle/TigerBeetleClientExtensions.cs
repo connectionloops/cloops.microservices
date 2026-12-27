@@ -5,6 +5,7 @@ namespace CLOOPS.microservices.Extensions;
 
 /// <summary>
 /// Contains helper methods for deriving deterministic TigerBeetle account and transaction IDs.
+/// Different string IDs give different results, except malformed ones: every unpaired surrogate is encoded as U+FFFD.
 /// </summary>
 public static partial class TigerBeetleClientExtensions
 {

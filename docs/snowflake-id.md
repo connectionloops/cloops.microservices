@@ -12,7 +12,7 @@ A Snowflake ID is a 64-bit (effectively 63-bit) integer composed of three parts:
 
 - **Timestamp** — milliseconds since a fixed epoch (default `2015-01-01 UTC`). Gives rough time ordering.
 - **Generator-id** (a.k.a. node/worker id) — the part *you* configure. It must be **unique per replica** so that two pods never produce the same ID.
-- **Sequence** — incremented within the same millisecond and reset on each new tick, so a single generator can mint many IDs per ms without collisions.
+- **Sequence** — incremented within the same millisecond and reset on each new tick, so a single generator can mint 4,096 IDs per ms without collisions. In a larger burst `CreateId()` waits for the next millisecond instead of throwing.
 
 The result is a low-latency, uncoordinated, roughly time-ordered, compact, and highly available ID — no database round-trip, no central coordinator, no single point of failure.
 
@@ -51,7 +51,9 @@ If `ENABLE_SNOWFLAKE_ID` is set but `SNOWFLAKE_GENERATOR_ID` is missing or not a
 When enabled and configured, `App` calls the upstream IdGen DI extension:
 
 ```csharp
-builder.Services.AddIdGen(appSettings.SnowflakeGeneratorId);
+builder.Services.AddIdGen(
+    appSettings.SnowflakeGeneratorId,
+    () => new IdGeneratorOptions(sequenceOverflowStrategy: SequenceOverflowStrategy.SpinWait));
 ```
 
 This registers **both** `IdGen.IdGenerator` and `IIdGenerator<long>` as singletons pointing at the same generator instance. Inject whichever type you prefer.
@@ -83,10 +85,10 @@ public class OrderService
 }
 ```
 
-To mint many IDs at once, prefer `Take(n)` over calling `CreateId()` in a loop — `IdGenerator` implements `IEnumerable<long>` as a never-ending stream of IDs:
+To mint many IDs, call `CreateId()` in a loop. If you inject `IdGenerator` itself, `Take(n)` does the same:
 
 ```csharp
-var ids = _idGen.Take(100).ToArray();
+var ids = idGenerator.Take(100).ToArray();
 ```
 
 The injected generator is a singleton; share it across services and concurrent tasks. Do not dispose it — the host owns the singleton.
@@ -117,10 +119,10 @@ spec:
             - name: SNOWFLAKE_GENERATOR_ID
               valueFrom:
                 fieldRef:
-                  fieldPath: metadata.annotations['apps.kubernetes.io/pod-index']
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
 ```
 
-> The `apps.kubernetes.io/pod-index` annotation is available on Kubernetes 1.31+ (beta) and gives the pod's ordinal. On older clusters, derive the ordinal from the pod name (`<statefulset-name>-<ordinal>`) in an init container or a small startup script and export it as `SNOWFLAKE_GENERATOR_ID`.
+> The `apps.kubernetes.io/pod-index` label is available on Kubernetes 1.31+ (beta) and gives the pod's ordinal. On older clusters, derive the ordinal from the pod name (`<statefulset-name>-<ordinal>`) in an init container or a small startup script and export it as `SNOWFLAKE_GENERATOR_ID`.
 
 Because StatefulSet pod names are stable across restarts, the same ordinal maps to the same replica, so IDs stay collision-free even after reschedules.
 

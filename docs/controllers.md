@@ -35,7 +35,7 @@ Controllers can be automatically registered with their interface in the dependen
 - If such an interface exists, the controller will be registered as `AddSingleton<Interface, ConcreteType>()`
 - If no matching interface is found, the concrete type will be registered directly
 
-**Note:** The interface name does not need to match the controller name. Any interface starting with "I" in the same namespace that the controller implements will be used for registration.
+**Note:** The interface name does not need to match the controller name, but `I{ClassName}` is preferred when the class implements several interfaces from its namespace.
 
 **Example:**
 

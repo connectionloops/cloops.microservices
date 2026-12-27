@@ -7,8 +7,7 @@
 3. [Extending AppSettings](#extending-appsettings)
 4. [Environment Variables](#environment-variables)
 5. [Secret Management](#secret-management)
-6. [Dependency Injection](#dependency-injection)
-7. [Examples](#examples)
+6. [How to read configs through Dependency Injection](#how-to-read-configs-through-dependency-injection)
 
 ## Overview
 
@@ -16,27 +15,7 @@ The `cloops.microservices` SDK provides a simple and flexible configuration syst
 
 ## BaseAppSettings
 
-`BaseAppSettings` is the base configuration class that reads values from environment variables. It includes the following properties:
-
-- `Debug` - Enable verbose debugging (default: `False`)
-- `NatsURL` - NATS server URL (default: `tls://nats.ccnp.cloops.in:4222`)
-- `NatsCreds` - NATS credentials content
-- `AssemblyName` - Application assembly name (auto-detected)
-- `OtelEndpoint` - OpenTelemetry endpoint URL
-- `OtelHeaders` - OpenTelemetry headers
-- `Cluster` - Target cluster name (default: `ccnp`)
-- `ConnectionString` - SQL database connection string
-- `EnableMigrations` - Enable/disable startup database migrations when a `migrations` folder is present (default: `True`)
-- `EnableNatsConsumers` - Enable/disable NATS consumers (default: `False`)
-- `EnableRestEndpoints` - Enable/disable lightweight REST endpoints (default: `True`)
-- `RestPort` - Port used by the lightweight REST endpoint server (default: `8080`)
-- `RestApiSecret` - Shared secret for REST endpoints marked `RestAuth.Required`
-- `TigerBeetleAddresses` - Comma-separated TigerBeetle replica addresses
-- `TigerBeetleClusterId` - TigerBeetle cluster ID (default: `0`)
-- `EnableSnowflakeId` - Enable/disable Snowflake ID generation via IdGen (default: `False`)
-- `SnowflakeGeneratorId` - Unique, stable per-node generator id for IdGen (required when `EnableSnowflakeId` is `True`)
-
-All properties use `init` accessors and read from environment variables with sensible defaults.
+`BaseAppSettings` has one property per SDK setting, read once from the environment when the app starts. The [tables below](#environment-variables) list the variables with their properties. `AssemblyName` is the only property without a variable: it is the name of your app's assembly.
 
 ## Extending AppSettings
 
@@ -59,92 +38,156 @@ public class AppSettings : BaseAppSettings
 }
 ```
 
-Make sure the `AppSettings` you just created is in `.*.services` namespace so that it is auto registered in DI.
+Put `AppSettings` in a namespace ending with `services`, so the SDK registers it in DI. To also use it as `app.appSettings` in `Program.cs`:
 
 ```csharp
+using CLOOPS.microservices;
+using yourapp.services;
+
 var app = new App();
 app.appSettings = new AppSettings(); // Use your custom class
-app.builder.Services.AddSingleton<AppSettings>(app.appSettings);
+await app.RunAsync();
 ```
+
+The SDK configures its own features inside `new App()`, before your class exists. Change them with environment variables, not by overriding a property.
 
 ## Environment Variables
 
-Configuration values are loaded from environment variables. Set them before starting your application. Below is a comprehensive reference of all environment variables used by the SDK.
+No variable is required to start. An optional feature is off, and costs nothing, until its variable is set. Two things are on by default: NATS (`NATS_URL`) and the REST server (`ENABLE_REST_ENDPOINTS`).
 
-### Environment Variables Reference
+On/off variables accept `True`, `False`, `1` or `0` in any case. The one exception is `NATS_CONSUMER_DOUBLE_ACK`, see [below](#nats). `REST_PORT`, `TB_CLUSTER_ID`, `HTTP_TIMEOUT_SECONDS` and `INBOX_RETENTION_DAYS` accept whole numbers. For all of these an empty value means the default, and an invalid value stops the app at startup with an error that names the variable.
 
-| Variable Name                  | Category       | Description                                                                                                                                                                                                                                                                                                                                                          | Default Value                    | Required |
-| ------------------------------ | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- | -------- |
-| `DEBUG`                        | Microservice   | Turns on verbose logging and additional diagnostics when set to `True`                                                                                                                                                                                                                                                                                               | `False`                          | No       |
-| `NATS_URL`                     | NATS           | Specifies the NATS server URL. For running on prod CCNP, set to `tls://nats-headless.ccnp.cloops.in:4222` for faster within cluster operations                                                                                                                                                                                                                       | `tls://nats.ccnp.cloops.in:4222` | No       |
-| `NATS_CREDS`                   | NATS           | Inline content of the NATS credentials file used for authentication                                                                                                                                                                                                                                                                                                  | None                             | No       |
-| `NATS_SUBSCRIPTION_QUEUE_SIZE` | NATS           | Maximum limit of messages queued up for each subscription. Use this to control backpressure                                                                                                                                                                                                                                                                          | `20000`                          | No       |
-| `NATS_CONSUMER_MAX_DOP`        | NATS           | Maximum degree of parallelism for all consumers. These many messages can be processed in parallel from the message queue. This puts upper limit on rps (request per second) indirectly (e.g. if your avg latency is 200ms then max_dop × 5 is your max throughput). Increase this in order to support higher rps. Consider giving higher core / memory count as well | `128`                            | No       |
-| `NATS_ACCOUNT_SIGNING_SEED`    | NATS (Minting) | Signing account seed. **⚠️ Highly confidential. Only use in trusted services running on trusted infrastructure.** Used by minting service when you need your application to mint new NATS tokens. See instructions below                                                                                                                                             | None                             | No       |
-| `NATS_ACCOUNT_PUBLIC_KEY`      | NATS (Minting) | Main account public key. **⚠️ Highly confidential. Only use in trusted services running on trusted infrastructure.** Used by minting service when you need your application to mint new NATS tokens. See instructions below                                                                                                                                          | None                             | No       |
-| `DOTNET_ENVIRONMENT`           | Microservice   | Controls the .NET runtime environment. Set to `Development`, or any non-`Production` value, to render logs in a human-friendly console format. `Production` uses compact JSON logs                                                                                                                                                                                   | `Production`                     | No       |
-| `CCNPOTELENDPOINT`             | Microservice   | OTEL collector endpoint for exporting telemetry to CCNP                                                                                                                                                                                                                                                                                                              | None                             | No       |
-| `CCNPOTELHEADERS`              | Microservice   | Additional OTEL headers required when sending telemetry to CCNP                                                                                                                                                                                                                                                                                                      | None                             | No       |
-| `CLUSTER`                      | Microservice   | Target cluster where the service runs                                                                                                                                                                                                                                                                                                                                | `ccnp`                           | No       |
-| `CNSTR`                        | Microservice   | SQL database connection string                                                                                                                                                                                                                                                                                                                                       | None                             | No       |
-| `ENABLE_MIGRATIONS`            | Microservice   | Controls whether startup database migrations run when a `migrations` folder exists next to the app binary                                                                                                                                                                                                                                                            | `True`                           | No       |
-| `ENABLE_NATS_CONSUMERS`        | Microservice   | Controls whether NATS consumers start with the service                                                                                                                                                                                                                                                                                                               | `False`                          | No       |
-| `ENABLE_REST_ENDPOINTS`        | Microservice   | Controls whether the lightweight REST server starts. The SDK provides `/healthz` and `/readyz` when enabled                                                                                                                                                                                                                                                          | `True`                           | No       |
-| `REST_PORT`                    | Microservice   | Port used by the lightweight REST server                                                                                                                                                                                                                                                                                                                             | `8080`                           | No       |
-| `REST_API_SECRET`              | Microservice   | Shared secret required by REST endpoints marked `RestAuth.Required`. Send it as `Authorization: Bearer <secret>` or `X-CLOOPS-REST-SECRET: <secret>`                                                                                                                                                                                                                 | None                             | Only for auth-required REST endpoints |
-| `TB_ADDRESSES`                 | TigerBeetle    | Comma-separated TigerBeetle replica addresses. When provided, the SDK registers `TigerBeetle.Client` in dependency injection                                                                                                                                                                                                                                         | None                             | No       |
-| `TB_CLUSTER_ID`                | TigerBeetle    | TigerBeetle cluster ID used when creating the client                                                                                                                                                                                                                                                                                                                 | `0`                              | No       |
-| `ENABLE_SNOWFLAKE_ID`          | Snowflake      | When `True`, registers the IdGen Snowflake ID generator in dependency injection. Requires `SNOWFLAKE_GENERATOR_ID` to be set to a unique, stable per-node value                                                                                                                                                                                                       | `False`                          | No       |
-| `SNOWFLAKE_GENERATOR_ID`        | Snowflake      | Integer generator (node) id for IdGen. Must be unique per replica and stable across restarts (e.g. a Kubernetes StatefulSet pod ordinal). The app errors out at startup if `ENABLE_SNOWFLAKE_ID` is `True` and this is missing/invalid                                                                                                                              | None                             | Yes, when `ENABLE_SNOWFLAKE_ID=True` |
+"Required" below means required for that feature.
 
-### Setting Environment Variables
+### App
 
-Set environment variables before starting your application:
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `DEBUG` | `Debug` | `False` | No | Logs at `Debug` level |
+| `DOTNET_ENVIRONMENT` | | `Production` | No | `Production` logs compact JSON. Any other value logs readable text |
+| `CLUSTER` | `Cluster` | `ccnp` | No | Cluster name attached to telemetry |
+| `OTELENDPOINT` | `OtelEndpoint` | None | No | OTLP **gRPC** collector address, e.g. `http://alloy:4317`. Turns on [metrics](./metrics.md) and [traces](./tracing.md) |
+| `OTELHEADERS` | `OtelHeaders` | None | If your collector needs them | Extra OTLP headers, e.g. `key1=value1,key2=value2`. Used only with `OTELENDPOINT` |
+
+`OTELENDPOINT` and `OTELHEADERS` have no underscore. The standard `OTEL_TRACES_SAMPLER` variables also work, see [Sampling](./tracing.md#sampling).
+
+### NATS
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `NATS_URL` | `NatsURL` | `nats://localhost:4222` | No | NATS server. **Set it to an empty string to run without NATS**, otherwise the service [never becomes ready](./rest.md#readiness) |
+| `NATS_CREDS` | `NatsCreds` | None | If the server needs it | Content of the credentials file, not its path. **Secret** |
+| `ENABLE_NATS_CONSUMERS` | `EnableNatsConsumers` | `False` | Yes, to receive messages | Starts your `[NatsConsumer]` methods |
+| `NATS_CONSUMER_MAX_DOP` | | `128` | No | How many messages are handled at once. At 200 ms per message, 128 gives about 640 messages a second |
+| `NATS_SUBSCRIPTION_QUEUE_SIZE` | | 2 × `NATS_CONSUMER_MAX_DOP` (`256`) | No | Messages held in memory per subscription. If it is too high, JetStream messages wait longer than their ack wait and are delivered twice |
+| `NATS_CONSUMER_DOUBLE_ACK` | | `True` | No | Waits for the server to confirm each JetStream ack. `False` is faster, but a crash can lose an ack and repeat a message. Accepts only `True` or `False`; anything else, including `0`, means `True` |
+| `NATS_DRAIN_TIMEOUT_SECONDS` | `NatsDrainTimeoutSeconds` | `20` | No | Time running handlers get to finish at [shutdown](./rest.md#shutdown). |
+| `NATS_DYNAMIC_CONSUMER_DISCOVERY_TIMEOUT_SECONDS` | | `30` | No | Time each `INatsDynamicConsumerSource` gets to list its consumers. `0` means no limit |
+| `POD_NAME` | | `HOSTNAME`, then the machine name | No | Fills `{POD_NAME}` in [queue group names](./consumer.md#queue-group-name-placeholders) |
+
+### Minting NATS credentials
+
+Set both to register `INatsTokenMintingService`. With only one, the app logs a warning and minting stays off. See [Decentralized JWT Auth for UI](./ui-jwt-auth.md).
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `NATS_ACCOUNT_SIGNING_SEED` | `NatsAccountSigningSeed` | None | Yes | Seed of an account **signing key**. Starts with `SA`. **Highly confidential:** it can mint any user in the account. Set it only on the service that mints |
+| `NATS_ACCOUNT_PUBLIC_KEY` | `NatsAccountPublicKey` | None | Yes | Public key of the **main** account, not of the signing key. Starts with `A`. Not a secret |
+
+To find them, on the machine that holds your `nsc` keys:
+
+- **Seed:** in `nsc/nkeys/keys/A`, run `find . -type f -name "*.nk"`, then read the file named after the **signing key's** public key.
+- **Public key:** run `nsc list keys --account=<account-name>` and take the **main** account's key.
+
+### REST
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `ENABLE_REST_ENDPOINTS` | `EnableRestEndpoints` | `True` | No | Serves `/healthz`, `/readyz` and your [REST endpoints](./rest.md) |
+| `REST_PORT` | `RestPort` | `8080` | No | Port to listen on |
+| `REST_API_SECRET` | `RestApiSecret` | None | Yes, if any endpoint uses `RestAuth.Required` | Shared secret callers must send. **Secret** |
+
+### Outgoing HTTP calls
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `HTTP_TIMEOUT_SECONDS` | `HttpTimeoutSeconds` | `30` | No | [Total timeout](./api.calls.md#timeouts) of every `IHttpClientFactory` client that doesn't set its own, from `1` to `65535`. Keep it below your consumers' `AckWait` |
+
+### SQL database
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `CNSTR` | `ConnectionString` | None | Yes | Registers `IDB`. The value [selects SQL Server or PostgreSQL](./db.md#connecting). **Secret** |
+| `ENABLE_MIGRATIONS` | `EnableMigrations` | `True` | No | Runs [migrations](./migrations.md) at startup when a `migrations` folder sits next to the app |
+
+### Outbox and inbox
+
+See [Outbox and Inbox](./outbox.md).
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `ENABLE_OUTBOX` | `EnableOutbox` | `False` | Yes | Turns on `IOutbox` and publishes saved events from this pod. Needs `CNSTR` and `NATS_URL` |
+| `ENABLE_INBOX` | `EnableInbox` | `False` | Yes | Turns on `IInbox`. Needs `CNSTR` |
+| `INBOX_RETENTION_DAYS` | `InboxRetentionDays` | `14` | No | How long handled messages are remembered. Must exceed the longest redelivery and [how long dead letters are kept](./outbox.md#retention) |
+
+### Storage and search
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `MANTICORE_URL` | `ManticoreEndpoint` | None | Yes | Manticore HTTP address, e.g. `http://localhost:9308`. Registers [`IManticore`](./manticore.md) |
+| `MINIO_ENDPOINT` | `ObjectStoreEndpoint` | None | Yes | `host:port` or a URL. Registers [`IObjectStore`](./min-io.md) |
+| `MINIO_ACCESS_KEY` | `ObjectStoreAccessKey` | None | Yes | Access key. Without it a warning is logged and object storage stays off |
+| `MINIO_SECRET_KEY` | `ObjectStoreSecretKey` | None | Yes | Secret key, same behaviour. **Secret** |
+| `MINIO_PUBLIC_ENDPOINT` | `ObjectStorePublicEndpoint` | `MINIO_ENDPOINT` | No | Address written into presigned URLs, when browsers use a different one |
+| `MINIO_REGION` | `ObjectStoreRegion` | `us-east-1` | No | Region requests are signed for |
+| `MINIO_USE_SSL` | `ObjectStoreUseSsl` | `True` | No | TLS for an endpoint given without a scheme. |
+
+### Caching
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `REDIS_CONNECTION_STRING` | `RedisConnectionString` | None | No | Adds Redis as the shared second level of [caches](./caching.md). Without it, caches live in each pod's memory. **Secret** if it has a password |
+| `REDIS_INSTANCE_NAME` | `RedisInstanceName` | `{AssemblyName}:` | No | Prefix for every Redis key, so services can share a Redis |
+
+### Feature flags
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `GROWTHBOOK_CLIENT_KEY` | `GrowthBookClientKey` | None | Yes | Loads [feature flags](./feature-flags.md) from GrowthBook. Without it every flag returns its default |
+| `GROWTHBOOK_API_HOST` | `GrowthBookApiHost` | `https://gb-proxy.ccnp.cloops.in` | Set it to the internal address inside the cluster | GrowthBook proxy address. The default is [public](./feature-flags.md#turning-it-on) |
+
+### TigerBeetle
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `TB_ADDRESSES` | `TigerBeetleAddresses` | None | Yes | Comma-separated replica addresses. Registers [`TigerBeetle.Client`](./tigerbeetle.md) |
+| `TB_CLUSTER_ID` | `TigerBeetleClusterId` | `0` | No | Cluster ID. |
+
+### Snowflake IDs
+
+| Variable | Property | Default | Required | What it does |
+| --- | --- | --- | --- | --- |
+| `ENABLE_SNOWFLAKE_ID` | `EnableSnowflakeId` | `False` | Yes | Registers the [ID generator](./snowflake-id.md) |
+| `SNOWFLAKE_GENERATOR_ID` | `SnowflakeGeneratorId` | None | Yes | Number unique to each replica and stable across restarts. Without it the app stops at startup |
+
+### Example
+
+A local service with NATS consumers and a database:
 
 ```bash
-export DEBUG=True
-export NATS_URL=tls://nats.example.com:4222
-export NATS_CREDS="your-credentials-here"
-export CNSTR="Server=localhost;Database=mydb;..."
-export ENABLE_MIGRATIONS=True
-export TB_ADDRESSES="127.0.0.1:3000"
-export TB_CLUSTER_ID=0
-export CLUSTER=production
 export DOTNET_ENVIRONMENT=Development
+export NATS_URL=nats://localhost:4222
 export ENABLE_NATS_CONSUMERS=True
-export ENABLE_REST_ENDPOINTS=True
-export REST_PORT=8080
-export REST_API_SECRET="your-rest-secret"
-export ENABLE_SNOWFLAKE_ID=True
-export SNOWFLAKE_GENERATOR_ID=3
+export CNSTR="Server=localhost;Database=mydb;User Id=<user>;Password=<password>;TrustServerCertificate=True"
 ```
 
-### TigerBeetle Variables
+A service that only uses REST:
 
-TigerBeetle is optional. If `TB_ADDRESSES` is empty, no TigerBeetle client is registered. If it is set, `cloops.microservices` parses the comma-separated addresses and registers a singleton `TigerBeetle.Client` using `TB_CLUSTER_ID`.
-
-Use TigerBeetle for ledger and accounting workloads such as account balances, credits and debits, money movement, transfers, pending transfers, and idempotent financial transaction processing. See [TigerBeetle](./tigerbeetle.md) for usage examples and links to the upstream .NET client documentation.
-
-### NATS Minting Service Variables
-
-**⚠️ Caution:** The following environment variables are highly confidential and should only be used in trusted services running on trusted infrastructure. They are used by the minting service when you need your application to mint new NATS tokens.
-
-#### NATS_ACCOUNT_SIGNING_SEED
-
-**How to get it:**
-
-1. On nats-box
-2. Run `cd /data/nsc/nkeys/keys/A`
-3. Run `find . -type f -name "*.nk" -o -name "*.seed"`
-4. Run `cat <account-signing-public-key>.nk` to get the account signing seed
-   - **Important:** Remember to pick public key of signing account, not main account
-
-#### NATS_ACCOUNT_PUBLIC_KEY
-
-**How to get it:**
-
-- Run this on nats-box to get the account public key: `nsc list keys --account=<account-name>`
-  - **Important:** Remember to pick the main account, not signing key
+```bash
+export NATS_URL=""
+export REST_PORT=8080
+export REST_API_SECRET="<your-secret>"
+```
 
 ## Secret Management
 
@@ -204,7 +247,7 @@ Doppler automatically injects environment variables from your configured project
 ### Basic Injection
 
 ```csharp
-namespace your.namespace.services;
+namespace yourapp.services;
 
 public class MyService
 {
@@ -229,5 +272,5 @@ public class MyService
 
 **Next Steps:**
 
-- **[How to register NATS consumer](./consumer.md)**
+- **[Registering your first NATS consumer](./consumer.md)**
 - [Back to documentation index](./README.md)

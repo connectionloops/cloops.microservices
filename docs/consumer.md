@@ -152,6 +152,12 @@ Once you've created your controller, the framework will automatically:
 4. Subscribe to the NATS subjects (e.g., `health.your.service`)
 5. Process incoming messages automatically
 
+Consumers are off by default. Turn them on with an environment variable:
+
+```bash
+export ENABLE_NATS_CONSUMERS=True
+```
+
 That's it! Your consumer is now ready to receive and process messages.
 
 ## Consumer Interceptors
@@ -389,7 +395,7 @@ logger.LogWarning(
     context.JetStream?.NumDelivered ?? 1);
 ```
 
-> **This is observability, not policy.** Retry budgets and dead-letter routing stay in stream and consumer configuration owned by the control plane. `MaxDeliver` is not carried on the message, so you cannot derive "is this the final attempt" from `NumDelivered`. For terminal escalation, subscribe to JetStream's `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES` advisory instead of hard-coding the retry limit in application code.
+> **Don't build a retry limit from this.** To limit attempts, set [`MaxAttempts`](#retries-and-long-handlers). To keep messages that failed for good, set [`DeadLetter`](#dead-letters).
 
 ### Unit Testing Your Handlers
 
@@ -470,6 +476,65 @@ NATS Queue Group Name for load balancing. This parameter:
 - Only valid for **core subscriptions** (non-durable consumers)
 - For durable subscriptions, queue groups are controlled through the `ConsumerId`
 - If omitted, an empty string is used (which still enables load balancing)
+
+### Retries and Long Handlers
+
+For durable (JetStream) consumers. All three are optional; without them nothing changes.
+
+```cs
+[NatsConsumer("orders.created", "orders-worker", MaxAttempts = 5, RetryBackoff = "1s,5s,30s", HeartbeatFor = "10m")]
+```
+
+| Option         | What it does                                                                                                   |
+| -------------- | -------------------------------------------------------------------------------------------------------------- |
+| `RetryBackoff` | Waits this long before each retry. The last value repeats                                                      |
+| `MaxAttempts`  | Gives up after this many attempts and logs an error. Without [`DeadLetter`](#dead-letters) it is gone          |
+| `HeartbeatFor` | Keeps a slow handler's message from being redelivered while it runs, for at most this long                     |
+
+- Keep the consumer's `MaxDeliver` above `MaxAttempts`, or the server gives up first, without the error log.
+- With `MaxAttempts` or `HeartbeatFor`, a consumer takes one message per free worker instead of reading ahead. Very fast handlers get slower.
+- On a plain NATS subscription these options fail at startup.
+
+More detail: [Consumer reliability](https://github.com/connectionloops/cloops.nats/blob/main/docs/ConsumerReliability.md) in `cloops.nats`.
+
+### Dead letters
+
+```cs
+[NatsConsumer("orders.created", "billing", MaxAttempts = 5, DeadLetter = "dlq.billing")]
+```
+
+When a durable consumer gives up on a message, the SDK first stores it on the `DeadLetter` subject, with the error in its headers. That covers used-up attempts, an invalid or unreadable payload, and a terminate by the handler, an exception handler or an interceptor. If it cannot be stored, the message is kept and retried, so nothing is lost.
+
+You need a stream that captures `dlq.>`, with `limits` retention, without `MaxMsgsPerSubject`, and with a `DuplicateWindow` longer than `AckWait` and the last `RetryBackoff` (30 seconds without one). The service needs permission to publish on the `DeadLetter` subject. Leave `MaxDeliver` at -1 on the consumer and set `MaxAttempts` in code; otherwise the server can give up first.
+
+While dead letters cannot be stored, their messages wait and count towards `MaxAckPending` (1000 by default). When that many wait, the consumer stops, healthy messages included.
+
+Headers are ASCII: other characters in them, and in the stored error message, become `?`. The payload is not affected.
+
+Once the cause is fixed, replay:
+
+```cs
+var queue = new NatsDeadLetterQueue(client, "dlq.billing"); // client: ICloopsNatsClient
+
+await foreach (var letter in queue.ListAsync(ct))
+    logger.LogInformation("{Sequence} {Consumer}: {Error}", letter.Sequence, letter.Consumer, letter.ErrorMessage);
+
+if (await queue.GetAsync(42, ct) is { } one) // a sequence from the list
+    await queue.ReplayAsync(one.Sequence, ct); // or ReplayAllAsync, DeleteAsync
+```
+
+Only the consumer that failed receives the replay. For that, add the subject `replay.<stream>.>` to the original stream and `replay.<stream>.<consumer>.*` to the consumer's filter subjects. Without them a replay throws and tells you what to add.
+
+A message can arrive twice, so guard work that must happen once with the [inbox](./outbox.md#inbox). It recognises a message by `msg.GetStableId()`, which is the same on every redelivery and replay.
+
+Always add an alert, because a dead-letter queue nobody watches still loses messages:
+
+```yaml
+- alert: NatsDeadLetters
+  expr: sum by (consumer) (increase(nats_consumer_dead_letters_total[10m])) > 0
+```
+
+Details: [cloops.nats dead letters](https://github.com/connectionloops/cloops.nats/blob/main/docs/DeadLetters.md).
 
 ### Queue Group Name Placeholders
 

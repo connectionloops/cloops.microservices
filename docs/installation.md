@@ -3,7 +3,7 @@
 ## Pre-requisite: Run NATS server
 
 1. Install docker from [here](https://www.docker.com/get-started/) if you don't already have it.
-2. Install .NET SDK 9.0 from [here](https://dotnet.microsoft.com/en-us/download/dotnet) Make sure to download the correct version as per your OS and architecture. Make sure to download dotnet 9 not 10.
+2. Install .NET SDK 11.0 (or 10.0) from [here](https://dotnet.microsoft.com/en-us/download/dotnet). Make sure to download the correct version as per your OS and architecture. The SDK package supports services targeting `net10.0` and `net11.0`; building this repository itself requires the .NET 11 SDK.
 
 ### Starting NATS server for local dev
 
@@ -84,13 +84,13 @@ dotnet new cloops.microservice -n <name_of_service>
 
 ### 🔄 Existing Projects
 
-Add cloops.nats package reference to your `.csproj` file. Please note we deliberately want all of our consumers to stay on latest version of the SDK.
+Add the `cloops.microservices` package to your `.csproj` file. `*` always takes the newest version, including new major versions, so read the [change log](./change-log.md) when the major number changes. Use `2.*` to stay on version 2.
 
 ```xml
 <PackageReference Include="cloops.microservices" Version="*" />
 ```
 
-Once added, just to `dotnet restore` to pull in the SDK.
+Once added, run `dotnet restore` to pull in the SDK.
 
 Usage (Program.cs) -
 
@@ -101,6 +101,21 @@ using CLOOPS.microservices;
 var app = new App();
 await app.RunAsync();
 
+```
+
+### Settings to know first
+
+Every setting is an [environment variable](./config.md#environment-variables). These two surprise people:
+
+| You want to | Set |
+| --- | --- |
+| Receive NATS messages in your `[NatsConsumer]` methods | `ENABLE_NATS_CONSUMERS=True`. They are off by default |
+| Run a service that does not use NATS | `NATS_URL=""`. Otherwise the SDK keeps looking for NATS on localhost and `/readyz` stays `503` |
+
+To use [distributed locks](./distributed-locks.md), or a [cache](./caching.md) that refreshes with Redis, also create the bucket they are stored in:
+
+```bash
+nats kv add locks
 ```
 
 ### Custom Intro Message
@@ -121,7 +136,6 @@ var app = new App((settings, builder) =>
         Application: {settings.AssemblyName}
         Environment: {builder.Environment.EnvironmentName}
         Cluster:     {settings.Cluster}
-        NATS:        {settings.NatsURL}
     ";
 });
 
@@ -133,7 +147,7 @@ If no custom function is provided, the default CLOOPS banner will be displayed.
 
 ---
 
-> If you would like to know more about services. Please read [services](/docs/services.md)
+> To know more about services, read [services](./services.md)
 
 ## Next Steps
 
