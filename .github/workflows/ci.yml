@@ -57,7 +57,9 @@ jobs:
           echo "Package version: $VERSION"
 
       - name: Start test servers
-        run: docker compose -f tests/compose.yml up --detach --wait
+        run: |
+          docker compose -f tests/compose.yml up --detach --wait
+          curl --silent --show-error --fail --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:19000/minio/health/live
 
       # Builds the SDK too, once: the tests and the package below both use this output.
       - name: Build

@@ -7,9 +7,9 @@ namespace cloops.microservices.sdk.Tests;
 /// The MinIO server the object storage tests run against. Point <c>CLOOPS_TEST_MINIO_ENDPOINT</c> at
 /// one with these credentials, or start the container the default endpoint expects:
 /// <code>
-/// docker run -d --name cloops-minio -p 127.0.0.1:19000:9000 \
+/// docker run -d --name cloops-minio -p 127.0.0.1:19000:9000 --tmpfs /data \
 ///   -e MINIO_ROOT_USER=cloops-test -e MINIO_ROOT_PASSWORD=cloops-test-secret \
-///   quay.io/minio/minio server /data
+///   cleanstart/minio:latest server /data
 /// </code>
 /// </summary>
 internal static class Minio

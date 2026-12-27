@@ -75,12 +75,14 @@ The upload must send the same `Content-Type` it was signed with, or MinIO answer
 ## Running locally
 
 ```bash
-docker run -d --name minio -p 127.0.0.1:9000:9000 \
+docker run -d --name minio -p 127.0.0.1:9000:9000 --tmpfs /data \
   -e MINIO_ROOT_USER=dev -e MINIO_ROOT_PASSWORD=dev-secret \
-  quay.io/minio/minio server /data
+  cleanstart/minio:latest server /data
 
 export MINIO_ENDPOINT=http://127.0.0.1:9000 MINIO_ACCESS_KEY=dev MINIO_SECRET_KEY=dev-secret
 ```
+
+MinIO itself no longer publishes images, so this uses one from CleanStart. With `--tmpfs`, the files are gone when the container stops.
 
 ---
 
