@@ -4,7 +4,7 @@ A distributed lock lets one instance of your service do a piece of work while th
 
 Locks reduce duplicate work. They do not replace idempotency, see [What a lock does not guarantee](#what-a-lock-does-not-guarantee).
 
-> This page describes `cloops.nats` 2.1.0 and later. The SDK brings 2.2.0. If your project pins an older version, or uses SDK 1.x, read [Older versions](#older-versions): there a lock is lost after about 30 seconds.
+> This page describes `cloops.nats` 2.1.0 and later. The SDK brings 2.3.0. If your project pins an older version, or uses SDK 1.x, read [Older versions](#older-versions): there a lock is lost after about 30 seconds.
 
 ## Setup
 

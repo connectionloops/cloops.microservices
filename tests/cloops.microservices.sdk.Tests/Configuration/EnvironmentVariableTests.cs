@@ -46,6 +46,10 @@ public class EnvironmentVariableTests
     [InlineData("HTTP_TIMEOUT_SECONDS", "0")]
     [InlineData("HTTP_TIMEOUT_SECONDS", "-1")]
     [InlineData("HTTP_TIMEOUT_SECONDS", "2.5")]
+    [InlineData("NATS_PUBLISH_MAX_RETRIES", "-1")]
+    [InlineData("NATS_PUBLISH_MAX_RETRIES", "1.5")]
+    [InlineData("NATS_PUBLISH_MAX_RETRIES", "many")]
+    [InlineData("NATS_PUBLISH_MAX_RETRIES", "65536")]
     public void InvalidNumbers_FailNamingTheVariable(string name, string value)
     {
         using var environment = new TestEnvironment();

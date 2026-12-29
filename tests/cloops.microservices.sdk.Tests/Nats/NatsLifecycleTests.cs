@@ -34,7 +34,7 @@ public class NatsLifecycleTests
     public async Task ConnectIsRetriedWhenTheServerIsDown()
     {
         var attempts = 0;
-        client.Setup(c => c.ConnectAsync()).Returns(() => ++attempts == 1
+        client.Setup(c => c.Connection.ConnectAsync()).Returns(() => ++attempts == 1
             ? ValueTask.FromException(new NatsException("can not connect"))
             : ValueTask.CompletedTask);
         using var service = new NatsLifecycleService(

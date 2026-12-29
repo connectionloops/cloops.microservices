@@ -21,7 +21,7 @@ env:
   TEST_PROJECT: tests/cloops.microservices.sdk.Tests/cloops.microservices.sdk.Tests.csproj
   BUILD_CONFIGURATION: Release
   MAJOR: 2
-  MINOR: 0
+  MINOR: 1
 
 jobs:
   build:

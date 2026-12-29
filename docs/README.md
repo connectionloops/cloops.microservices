@@ -51,6 +51,7 @@ Before diving in, it's recommended that you:
 | Send a request or an event to another service | [Calling other services](./calling-services.md) |
 | Publish an event with a database change, or handle a message once | [Outbox and inbox](./outbox.md) |
 | Share, validate and version message types | [Schema](./schema.md) |
+| Publish to a stream, and what to do when that fails | [Publish to a stream](./calling-services.md#publish-to-a-stream) |
 | Let a browser use NATS | [JWT auth for UI](./ui-jwt-auth.md) |
 | **HTTP** | |
 | Offer a REST endpoint or webhook | [REST endpoints](./rest.md) |

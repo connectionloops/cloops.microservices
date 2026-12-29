@@ -1,6 +1,7 @@
 using CLOOPS.NATS;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Serilog;
 
 namespace CLOOPS.microservices;
@@ -12,10 +13,16 @@ public partial class App
         if (!string.IsNullOrEmpty(appSettings.NatsURL))
         {
             // Built by the container, not here, so the container also disposes it at exit.
-            builder.Services.AddSingleton<ICloopsNatsClient>(_ => new CloopsNatsClient(
+            builder.Services.AddSingleton<ICloopsNatsClient>(sp => new CloopsNatsClient(
                 url: appSettings.NatsURL,
                 name: appSettings.AssemblyName,
-                creds: (!string.IsNullOrEmpty(appSettings.NatsCreds)) ? appSettings.NatsCreds : null
+                creds: (!string.IsNullOrEmpty(appSettings.NatsCreds)) ? appSettings.NatsCreds : null,
+                options: new CloopsNatsClientOptions
+                {
+                    MaxRetryAttempts = appSettings.NatsPublishMaxRetries,
+                    LoggerFactory = new NatsClientLoggerFactory(sp.GetRequiredService<ILoggerFactory>()),
+                    LogConnectionEvents = false, // NatsLifecycleService logs them
+                }
             ));
             builder.Services.AddHostedService<NatsLifecycleService>();
             builder.Services.AddSingleton<INatsMetricsService, NatsMetricsService>();

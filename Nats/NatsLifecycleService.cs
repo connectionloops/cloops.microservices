@@ -53,11 +53,12 @@ public class NatsLifecycleService : BackgroundService, IAsyncDisposable
         };
 
         // NATS.Net reconnects by itself, but only after the first connection succeeds.
+        // Connects through Connection, because the client's own ConnectAsync has a second retry loop inside, which hides an outage for 2 minutes.
         for (var delay = TimeSpan.FromSeconds(1); ; delay = delay * 2 < MaxRetryDelay ? delay * 2 : MaxRetryDelay)
         {
             try
             {
-                await _client.ConnectAsync().AsTask().WaitAsync(stoppingToken).ConfigureAwait(false);
+                await _client.Connection.ConnectAsync().AsTask().WaitAsync(stoppingToken).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)

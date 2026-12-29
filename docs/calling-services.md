@@ -96,15 +96,80 @@ if (!ack.Duplicate)
 
 ### Deduplication
 
-`MsgId` makes it safe to publish again after an error. A stream drops a second message with the same ID within its duplicate window, 2 minutes by default, and answers with `Duplicate` = `true`. `EnsureSuccess()` throws `NatsJSDuplicateMessageException` for a duplicate, so check `Duplicate` first if a repeat is fine.
+`MsgId` lets the SDK [send a message again](#what-the-sdk-sends-again) when its confirmation was lost. A stream drops a second message with the same ID within its duplicate window, 2 minutes by default, and answers with `Duplicate` = `true`. `EnsureSuccess()` throws `NatsJSDuplicateMessageException` for a duplicate, so check `Duplicate` first if a repeat is fine.
 
-Build the ID from your data, such as the order ID plus the event. A new GUID per attempt does nothing. It stops duplicates on the way **into** the stream only. For deliveries to your handler, see the [inbox](./inbox.md).
+Build the ID from your data, such as the order ID plus the event. With a new GUID per call, the stream cannot recognise a repeat. It stops duplicates on the way **into** the stream only. For deliveries to your handler, see the [inbox](./inbox.md).
+
+### Do not write your own retry loop
+
+**A retry loop around a stream publish is an anti-pattern.** The SDK already tries a failed `JsContext.PublishAsync` again, and so `StreamPublish` of a [schema package](#typed-subjects). By default that is one more time.
+
+```csharp
+// Wrong
+for (var attempt = 1; ; attempt++)
+{
+    try
+    {
+        await nats.JsContext.PublishAsync("orders.created", created, opts: new NatsJSPubOpts { MsgId = id }, cancellationToken: ct);
+        break;
+    }
+    catch (NatsJSPublishNoResponseException) when (attempt < 7)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+    }
+}
+```
+
+- **The loops multiply.** 7 calls of 2 sends each are 14 sends, at the moment when NATS is struggling.
+- **It can store the event twice.** The SDK sends nothing again later than 90 seconds after the call began, so that every copy arrives within the stream's duplicate window. Each call of your loop starts its own 90 seconds, and does not know that an earlier call may have stored the event. This loop runs for 3 minutes. A copy that arrives after the 2 minutes of the window is stored, and handled, again, although the `MsgId` is the same.
+
+```csharp
+// Right: one call, with an ID that is the same for the same event
+var ack = await nats.JsContext.PublishAsync(
+    "orders.created", created, opts: new NatsJSPubOpts { MsgId = $"{order.Id}.created" }, cancellationToken: ct);
+if (!ack.Duplicate)
+{
+    ack.EnsureSuccess(); // don't catch this just to publish again
+}
+```
+
+**To ride out longer interruptions, raise [`NATS_PUBLISH_MAX_RETRIES`](./config.md#nats).** It applies to every stream publish of the service. The pause before a retry doubles from 0.25 up to 5 seconds, and is shortened at random by up to half. Without responders, `5` covers about 4 to 8 seconds. When confirmations are missing, each attempt also waits up to 5 seconds for one. The caller waits all that time, so keep it below the timeout of a request, or the `AckWait` of a consumer.
+
+**When the call still fails, keep the work, not the loop:**
+
+| You publish | Do this |
+| --- | --- |
+| After saving to the database | Use the [outbox](./outbox.md). It keeps the event until a stream has it |
+| In a durable consumer | Let the exception out. NATS [delivers the message again](./consumer.md#retries-and-long-handlers) |
+| In a [background job](./background-jobs.md) | Mark work as done only after the publish. The next run picks up the rest |
+| While a caller waits | Return the error. The caller can repeat the request |
+
+Use the same `MsgId` in the later attempt. It may come after the duplicate window, so a consumer that must not handle an event twice also needs an [inbox](./inbox.md).
+
+### What the SDK sends again
+
+It does not retry everything:
+
+| Call | Sent again |
+| --- | --- |
+| `JsContext.PublishAsync` with a `MsgId` | When nothing responds, when no confirmation comes or the connection is lost, and when the server says that it is temporarily unavailable |
+| `JsContext.PublishAsync` without a `MsgId` | **Only when there are no responders**, because then nothing was stored. In the other cases a copy could be stored twice |
+| `JsContext.PublishAsync`, refused for good, for example because the stream is full | Never. The answer is in `ack.Error`, and `EnsureSuccess()` throws it |
+| `JsContext.PublishAsync` with a payload in pooled memory (`NatsMemoryOwner<byte>`) | Never |
+| `JsContext.TryPublishAsync`, `JsContext.PublishConcurrentAsync` | Never |
+| `nats.PublishAsync` and `nats.RequestAsync` (core NATS) | Never |
+| [KV](./kv.md) | Never |
+
+- [Locks](./distributed-locks.md) have their own rule: acquiring one keeps trying until its `timeout`, whatever this setting says.
+- A context from `CreateJetStreamContext()` retries like `JsContext`.
+- A publish that starts while the connection is lost waits for it without a limit. Pass a `CancellationToken`.
+- On a stream with a duplicate window below 2 minutes, choose a number of retries that fits into it.
 
 ### What can go wrong
 
 | Exception | Meaning |
 | --- | --- |
-| `NatsJSPublishNoResponseException` | No stream has this subject, or it did not confirm within 5 seconds. In the second case the message may be stored, so repeat it with the same `MsgId` |
+| `NatsJSPublishNoResponseException` | No stream has this subject, or it did not confirm within 5 seconds, also after the SDK's own retries. In the second case the message may be stored. See [what to do](#do-not-write-your-own-retry-loop) |
 | `NatsJSApiException`, from `EnsureSuccess()` | The stream refused it, for example because it is full |
 | `NatsPayloadTooLargeException` | Larger than the server allows, 1 MB by default. Put the content in [object storage](./min-io.md) and send its key |
 
@@ -187,7 +252,7 @@ You get none of a consumer's error handling, parallelism, metrics or draining. A
 
 ## Connection options
 
-The SDK's client uses NATS.Net's defaults. No environment variable changes them, so register your own client in `Program.cs`:
+[`NATS_PUBLISH_MAX_RETRIES`](./config.md#nats) sets the retries of stream publishes. For the other options, register your own client in `Program.cs`. It replaces the SDK's, so pass that setting on:
 
 ```csharp
 using CLOOPS.microservices;
@@ -204,7 +269,9 @@ app.builder.Services.AddSingleton<ICloopsNatsClient>(sp => new CloopsNatsClient(
     new CloopsNatsClientOptions
     {
         RequestTimeout = TimeSpan.FromSeconds(15),
+        MaxRetryAttempts = settings.NatsPublishMaxRetries,
         LoggerFactory = sp.GetRequiredService<ILoggerFactory>(),
+        LogConnectionEvents = false,
     }));
 await app.RunAsync();
 ```
@@ -216,8 +283,9 @@ Consumers, locks and `/readyz` then use it too. Register it with a function, as 
 | `RequestTimeout` | 5 seconds | Wait for a reply, and for a stream to confirm a publish |
 | `CommandTimeout` | 5 seconds | Wait for a command to be written to the connection |
 | `ConnectTimeout` | 2 seconds | Wait for the connection to open |
-| `LoggerFactory` | None | Shows NATS.Net's own log. Without it, that log is discarded |
-| `LogConnectionEvents` | `true` | With a `LoggerFactory`, also logs connects, disconnects, failed reconnects and dropped messages. The SDK already logs connects and disconnects, so set it to `false` to avoid double lines |
+| `MaxRetryAttempts` | 1 | How often a failed stream publish is [sent again](#what-the-sdk-sends-again) |
+| `LoggerFactory` | Only [retries](#observing-calls) | Your own client logs nothing without it. With it, NATS.Net's own log appears too: several lines and a stack trace for every failed connection attempt |
+| `LogConnectionEvents` | `false` in the SDK's client, else `true` | With a `LoggerFactory`, also logs connects, disconnects, failed reconnects and dropped messages. The SDK already logs connects and disconnects, so set it to `false` to avoid double lines |
 | `Configure` | None | Changes any other NATS.Net option: `o => o with { MaxReconnectRetry = 10 }` |
 
 A timeout of zero or less throws. `Timeout.InfiniteTimeSpan` means no limit.
@@ -227,6 +295,15 @@ A timeout of zero or less throws. `Timeout.InfiniteTimeSpan` means no limit.
 Each publish and request has a span from NATS.Net, and the receiving handler is in the same trace. See [Tracing](./tracing.md). There is no metric for outgoing messages; the receiving service [measures its handlers](./metrics.md).
 
 The log shows `✅ NATS connected`, `❌ NATS disconnected.` and `❌ Cannot connect to NATS, retrying in ...`.
+
+It also has one warning for each publish that is sent again, and for each lock that NATS did not answer:
+
+```text
+JetStream publish on orders.created was not confirmed, attempt 1: No response received from the server. Trying again in 00:00:00.1853370
+NATS did not answer while acquiring lock orders.rebuild-index; trying until 00:00:00.7500000 have passed
+```
+
+Further attempts of the same publish are logged at `Debug`. Subjects and lock keys are in these lines, payloads are not. To hide them, [quiet](./logging.md#quiet-one-namespace) `CLOOPS.NATS.CloopsNatsClient`.
 
 ## Troubleshooting
 
