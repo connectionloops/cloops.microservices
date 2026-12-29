@@ -22,7 +22,7 @@ A shop has two parts. *Orders* saves an order and publishes `orders.created`. *B
 
 **Failed forever, and nobody knows.** Bob has no billing account, so his message fails every time. After five attempts the consumer gives up, and the message is not delivered again. The only trace is a line in a log. → *Dead letters*
 
-Retrying more often does not help with the first three. A crash can always fall between two steps, unless both steps are one database transaction.
+Retrying more often does not help with the first three. A crash can always fall between two steps, unless both steps are one database transaction. A retry loop of your own around a stream publish can even [store the event twice](./calling-services.md#do-not-write-your-own-retry-loop).
 
 ## How they fit together
 

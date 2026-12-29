@@ -1,7 +1,32 @@
 # Change Log
 
+- [Version 2.1](#version-21)
 - [Version 2.0](#version-20)
 - [Version 1.1](#version-11)
+
+## Version 2.1
+
+No code change is needed. The change of behaviour comes from `cloops.nats` 2.3.0, which is now the minimum version.
+
+### Added
+
+- [`NATS_PUBLISH_MAX_RETRIES`](/docs/config.md#nats) sets how often a failed publish to a stream is sent again. The default is `1`, and `0` turns it off.
+- The log has a warning when a publish is sent again, and when NATS does not answer while a lock is acquired. See [Observing calls](/docs/calling-services.md#observing-calls).
+- Docs: [do not write your own retry loop](/docs/calling-services.md#do-not-write-your-own-retry-loop) around a stream publish, and [what the SDK sends again](/docs/calling-services.md#what-the-sdk-sends-again).
+
+### Changed, by `cloops.nats` 2.3.0
+
+- A failed `JsContext.PublishAsync` is sent once more: always when there were no responders, and after a missing confirmation or a passing server error only with a `MsgId`. A call that gets no confirmation can therefore take about 10 seconds instead of 5.
+- A consumer method that returns `null` for a durable message no longer ends that message silently. It counts as a failed attempt, so without `MaxAttempts` or `MaxDeliver` the message comes back without end. Return `new NatsAck(true)` for messages to drop.
+- Acquiring a lock while NATS does not answer is retried until the `timeout`, and then throws. Before, it threw at once. `null` still means only that someone else holds the lock.
+- When JetStream does not answer at startup, consumers wait for it for up to 2 minutes instead of stopping the process at once. An invalid option on one consumer stops the process before any consumer starts.
+- `Can't process message` no longer contains the payload.
+
+### Upgrade notes
+
+1. **Your own `cloops.nats` reference:** remove it or raise it to 2.3.0. The restore fails with `NU1605` when it is lower.
+2. **Your own client** registered after `new App()` still wins. The setting does not reach it unless you [pass it on](/docs/calling-services.md#connection-options).
+3. **Your own retry loops** around stream publishes: remove them.
 
 ## Version 2.0
 

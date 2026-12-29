@@ -29,7 +29,7 @@ Each span carries the service name, version, pod and cluster, the same [attribut
 
 ## How a trace crosses services
 
-The trace travels in the standard `traceparent` header, over HTTP and NATS. A service continues the trace of its caller, or starts a new one. NATS handlers do this from `cloops.nats` 2.1.0 on; the SDK brings 2.2.0.
+The trace travels in the standard `traceparent` header, over HTTP and NATS. A service continues the trace of its caller, or starts a new one. NATS handlers do this from `cloops.nats` 2.1.0 on; the SDK brings 2.3.0.
 
 **Create a new `NatsHeaders` for each publish.** NATS.Net writes `traceparent` into the headers you pass. Sharing one object between publishes mixes up their traces and is not thread-safe.
 

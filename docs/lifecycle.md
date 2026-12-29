@@ -97,6 +97,7 @@ So your handlers never run on an old schema, and everything you started is there
 | TigerBeetle unreachable | The app runs, and `/readyz` is `503` |
 | GrowthBook unreachable | The app runs, and flags return your defaults |
 | The stream or durable consumer of a `[NatsConsumer]` does not exist | **The process stops** with `CLOOPS NATS Subscription Failed`. Create it first, see [Additional setup](./additional-setup.md#streams-and-consumers) |
+| NATS is connected, but JetStream does not answer yet | Consumers wait for it for up to 2 minutes. Then **the process stops** |
 | Two `[NatsConsumer]` methods with the same subject | **The process stops** with `Duplicate consumer found for subject ...` |
 
 ## Shutdown order

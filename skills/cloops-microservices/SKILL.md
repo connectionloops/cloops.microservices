@@ -101,6 +101,17 @@ Before working on an area powered by cloops.microservices SDK, use below documen
 
 Rules that are easy to miss: the SDK never creates streams or consumers; a replay needs `replay.<stream>.>` on the stream and `replay.<stream>.<consumer>.*` in the consumer's filter; throw to have a message delivered again, because returning from the transaction records it as handled.
 
+## Publishing to a Stream
+
+**Never write a retry loop around `JsContext.PublishAsync` or `StreamPublish`, and remove one when you find it.** The SDK already sends a failed publish again. Loops multiply, and a copy sent after the stream's duplicate window (2 minutes by default) is stored and handled twice.
+
+- Make one call with a stable `MsgId` (`dedupeId` in `StreamPublish`), built from the data. Without it, the SDK only sends again when there were no responders.
+- For more retries, set `NATS_PUBLISH_MAX_RETRIES` (default `1`, `0` is off).
+- When the call finally fails, keep the work: the outbox, a redelivery of the message being handled, or a later run.
+- Core NATS publish and request, `TryPublishAsync`, `PublishConcurrentAsync` and KV are not retried at all. Do not claim otherwise.
+
+Details: https://github.com/connectionloops/cloops.microservices/blob/main/docs/calling-services.md#do-not-write-your-own-retry-loop
+
 ## Install
 
 ```bash

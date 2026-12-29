@@ -55,7 +55,7 @@ The SDK configures its own features inside `new App()`, before your class exists
 
 No variable is required to start. An optional feature is off, and costs nothing, until its variable is set. Two things are on by default: NATS (`NATS_URL`) and the REST server (`ENABLE_REST_ENDPOINTS`).
 
-On/off variables accept `True`, `False`, `1` or `0` in any case. The one exception is `NATS_CONSUMER_DOUBLE_ACK`, see [below](#nats). `REST_PORT`, `TB_CLUSTER_ID`, `HTTP_TIMEOUT_SECONDS` and `INBOX_RETENTION_DAYS` accept whole numbers. For all of these an empty value means the default, and an invalid value stops the app at startup with an error that names the variable.
+On/off variables accept `True`, `False`, `1` or `0` in any case. The one exception is `NATS_CONSUMER_DOUBLE_ACK`, see [below](#nats). `REST_PORT`, `TB_CLUSTER_ID`, `HTTP_TIMEOUT_SECONDS`, `INBOX_RETENTION_DAYS` and `NATS_PUBLISH_MAX_RETRIES` accept whole numbers. For all of these an empty value means the default, and an invalid value stops the app at startup with an error that names the variable.
 
 "Required" below means required for that feature.
 
@@ -81,6 +81,7 @@ On/off variables accept `True`, `False`, `1` or `0` in any case. The one excepti
 | `NATS_CONSUMER_MAX_DOP` | | `128` | No | How many messages each consumer handles at once, per pod. At 200 ms per message, 128 gives about 640 messages a second |
 | `NATS_SUBSCRIPTION_QUEUE_SIZE` | | 2 × `NATS_CONSUMER_MAX_DOP` (`256`) | No | Messages held in memory per subscription. If it is too high, JetStream messages wait longer than their ack wait and are delivered twice |
 | `NATS_CONSUMER_DOUBLE_ACK` | | `True` | No | Waits for the server to confirm each JetStream ack. `False` is faster, but a crash can lose an ack and repeat a message. Accepts only `True` or `False`; anything else, including `0`, means `True` |
+| `NATS_PUBLISH_MAX_RETRIES` | `NatsPublishMaxRetries` | `1` | No | How often a failed publish to a stream is [sent again](./calling-services.md#what-the-sdk-sends-again), from `0` (off) to `65535`. Nothing is sent again later than 90 seconds after the call began. Use this instead of [your own retry loop](./calling-services.md#do-not-write-your-own-retry-loop) |
 | `NATS_DRAIN_TIMEOUT_SECONDS` | `NatsDrainTimeoutSeconds` | `20` | No | Time running handlers get to finish at [shutdown](./rest.md#shutdown). |
 | `NATS_DYNAMIC_CONSUMER_DISCOVERY_TIMEOUT_SECONDS` | | `30` | No | Time each `INatsDynamicConsumerSource` gets to list its consumers. `0` means no limit |
 | `POD_NAME` | | `HOSTNAME`, then the machine name | No | Fills `{POD_NAME}` in [queue group names](./consumer.md#queue-group-name-placeholders) |
